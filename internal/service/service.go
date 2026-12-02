@@ -2,14 +2,17 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -149,6 +152,15 @@ func New() *Service {
 	return instance
 }
 
+// shutdownTimeout 是内部 http.Server.Shutdown 的最长等待；stopWaitTimeout 是
+// Stop() 外层等待 Run() 跑完清理的最长等待，必须留出余量，不能跟内层相等
+// （见 Run() 结尾的注释）。两者都明显小于 docker-compose 的 stop_grace_period，
+// 真正兜底容器强杀的是 compose 配置，这里只负责不在中间卡死。
+const (
+	shutdownTimeout = 12 * time.Second
+	stopWaitTimeout = 20 * time.Second
+)
+
 func (s *Service) Run() error {
 	s.mu.Lock()
 	if s.isRunning {
@@ -199,15 +211,31 @@ func (s *Service) Run() error {
 	if saved := savedLogLevel(cfg.LogLevel); saved != "" {
 		cfg.LogLevel = saved
 	}
+	// 默认路径是相对的 "logs/gateway.log"：容器里 cwd 是镜像层 /app，重建即丢，
+	// 数据卷挂的是 APIGATEWAY_DATA_DIR（/app/data）。只在用户没有显式改过
+	// file_path（仍是默认值）且数据目录已知时才接管，显式配置过的路径原样尊重。
+	logFilePath := cfg.LogFilePath
+	if logFilePath == "logs/gateway.log" {
+		if dataDir := strings.TrimSpace(os.Getenv("APIGATEWAY_DATA_DIR")); dataDir != "" {
+			logFilePath = filepath.Join(dataDir, "logs", "gateway.log")
+		}
+	}
 	logger.InitConsoleLogger(logger.ConsoleOptions{
 		Level:      logger.ParseLevel(cfg.LogLevel),
 		EnableFile: cfg.LogFile,
-		FilePath:   cfg.LogFilePath,
+		FilePath:   logFilePath,
 	})
 
 	notifySvc = notify.NewNotificationService()
 
 	logConfig := logger.DefaultLogConfig()
+	if cfg.LogMaxAgeDays > 0 {
+		logConfig.MaxAgeDays = cfg.LogMaxAgeDays
+	}
+	if cfg.LogMaxRecords > 0 {
+		logConfig.MaxRecords = cfg.LogMaxRecords
+	}
+	logConfig.LogBodies = cfg.LogBodies
 	logStorage := logger.NewLogStorage(db.Get())
 	if err := logStorage.InitTables(); err != nil {
 		logger.DefaultConsole().Error("service", "log storage init failed", "error", err.Error())
@@ -279,8 +307,11 @@ func (s *Service) Run() error {
 	})
 	proxyMux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		rapis, _ := store.A().GetRAPIs()
-		lapis, _ := store.A().GetLAPIs()
+		// 只读本地镜像：管理模式下 store.A() 是远端 Supabase，这个无认证端点每次
+		// 访问都会打 2 次中心请求（旧 compose 健康检查每 30s 一次）。本地镜像就是
+		// 网关实际路由所用的数据。
+		rapis, _ := db.Get().GetRAPIs()
+		lapis, _ := db.Get().GetLAPIs()
 		stats, _ := db.Get().GetRAPIStats()
 		totalReq := 0
 		for _, s := range stats {
@@ -288,9 +319,17 @@ func (s *Service) Run() error {
 		}
 		fmt.Fprintf(w, `{"proxy":"running","proxy_port":%d,"web_port":%d,"rapi_count":%d,"lapi_count":%d,"total_requests":%d}`, cfg.ProxyPort, cfg.WebPort, len(rapis), len(lapis), totalReq)
 	})
+	if len(cfg.ClientKeys) > 0 {
+		logger.DefaultConsole().Info("service", "[STARTUP] proxy client auth enabled",
+			"keys", len(cfg.ClientKeys))
+	} else {
+		logger.DefaultConsole().Warn("service",
+			"[STARTUP] proxy client auth disabled: anyone who can reach the proxy port can spend upstream quota "+
+				"(set [proxy] client_keys or APIGATEWAY_CLIENT_KEYS)")
+	}
 	httpServer = &http.Server{
 		Addr:         proxyAddr,
-		Handler:      proxyMux,
+		Handler:      clientAuth(cfg.ClientKeys, proxyMux),
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 0,
 		IdleTimeout:  120 * time.Second,
@@ -319,9 +358,13 @@ func (s *Service) Run() error {
 	// 记录最终生效端口，供 /metrics 暴露（见 metrics.go 的 runtimePorts）。
 	runtimePorts.proxy = cfg.ProxyPort
 	runtimePorts.web = cfg.WebPort
+	allowedHosts := webAllowedHosts(webHost)
+	logger.DefaultConsole().Info("service", "[STARTUP] dashboard Host allowlist",
+		"hosts", strings.Join(sortedKeys(allowedHosts), ","),
+		"hint", "add more via APIGATEWAY_WEB_ALLOWED_HOSTS (comma-separated)")
 	webServer = &http.Server{
 		Addr:        webAddr,
-		Handler:     originGuard(createWebHandler()),
+		Handler:     hostGuard(allowedHosts, originGuard(createWebHandler())),
 		ReadTimeout: 30 * time.Second,
 		IdleTimeout: 120 * time.Second,
 	}
@@ -470,18 +513,27 @@ func (s *Service) Run() error {
 		return err
 	}
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// shutdownTimeout 必须明显小于 Stop() 外层等待 doneCh 的时限（见下方
+	// Service.Stop），否则两者几乎同时到期：Run() 这边刚处理完，Stop() 已经
+	// 判定超时返回错误——调用方看到"关闭失败"，但进程其实关得很干净。
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer shutdownCancel()
 
-	// Shutdown errors mean connections didn't drain in time — worth one
-	// log line, not a startup-blocking failure (we're already stopping).
+	// http.Server.Shutdown 不会在 ctx 到期时强行断开仍在处理的连接——它只是
+	// 停止接受新连接、等待存量请求跑完，ctx 到期时原样返回其 Err()，连接
+	// 继续在后台跑到自己结束。那样一来"Flush 最后几条日志"的承诺就是假的：
+	// 还在跑的流式/SSE 请求的事件会在队列关闭后被静默丢弃。ctx 到期即视为
+	// "没有体面关闭成功"，强制 Close() 切断剩余连接，让下面的日志落盘
+	// 真正反映最终状态，也不留给进程退出之后的 goroutine。
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		logger.DefaultConsole().Warn("service", "proxy server shutdown failed",
+		logger.DefaultConsole().Warn("service", "proxy server shutdown timed out, forcing close",
 			"error", err.Error())
+		_ = httpServer.Close()
 	}
 	if err := webServer.Shutdown(shutdownCtx); err != nil {
-		logger.DefaultConsole().Warn("service", "web server shutdown failed",
+		logger.DefaultConsole().Warn("service", "web server shutdown timed out, forcing close",
 			"error", err.Error())
+		_ = webServer.Close()
 	}
 
 	// Flush in-flight request logs so the last requests before shutdown are not lost.
@@ -505,7 +557,7 @@ func (s *Service) Stop() error {
 
 	select {
 	case <-s.doneCh:
-	case <-time.After(10 * time.Second):
+	case <-time.After(stopWaitTimeout):
 		return fmt.Errorf("shutdown timeout")
 	}
 
@@ -519,7 +571,7 @@ func (s *Service) Stop() error {
 func discoverUpstreamModels(ctx context.Context, baseURL, fetchToken string) ([]string, int, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	// Detect whether this is a real Google Generative Language API endpoint.
-	// Google uses /v1beta/models?key=..., the x-goog-api-key header, and returns
+	// Google uses /v1beta/models with the x-goog-api-key header (never ?key=), and returns
 	// {models:[{name:"models/..."}]} — completely different from OpenAI's
 	// /v1/models + Bearer + {data:[{id}]}. Branching here is required; the OpenAI
 	// path returns 401/404 against the genuine Google API.
@@ -528,7 +580,7 @@ func discoverUpstreamModels(ctx context.Context, baseURL, fetchToken string) ([]
 	var modelsURL string
 	httpReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "", nil)
 	if googleNative {
-		modelsURL = apiformat.BuildGoogleListModelsURL(baseURL, fetchToken)
+		modelsURL = apiformat.BuildGoogleListModelsURL(baseURL)
 		httpReq.Header.Set(apiformat.GoogleAPIKeyHeader, fetchToken) // Google API key auth (not Bearer).
 	} else {
 		// OpenAI-compatible: normalise base URL and call /v1/models.
@@ -562,7 +614,9 @@ func discoverUpstreamModels(ctx context.Context, baseURL, fetchToken string) ([]
 	}
 
 	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
+		// 上限封顶：这是未认证上游的响应，没有大小保证；不限制会让一个异常
+		// 响应把整段内容塞进错误信息/日志。
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 		logger.DefaultConsole().Warn("service", "[FETCH] models fetch failed",
 			"url", modelsURL, "status", resp.StatusCode)
@@ -572,7 +626,7 @@ func discoverUpstreamModels(ctx context.Context, baseURL, fetchToken string) ([]
 
 	var modelNames []string
 	if googleNative {
-		bodyBytes, readErr := io.ReadAll(resp.Body)
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		if readErr != nil {
 			return nil, 502, fmt.Errorf("read models response failed: %v", readErr)
 		}
@@ -615,6 +669,139 @@ func isContainerEnv() bool {
 		}
 	}
 	return false
+}
+
+// webAllowedHosts 是面板接受的 Host 头白名单（只比主机名，不比端口）。
+//
+// 为什么需要：面板 API 无认证，唯一防线原本是"只绑回环"+ originGuard。但
+// DNS 重绑定攻击下，恶意网页把自己的域名解析到 127.0.0.1 后，浏览器认为
+// 是同源请求：GET 直接放行可读走全部明文 token，写请求的 Origin 与 Host
+// 也是同一个攻击者域名、originGuard 的同源比对必然通过。校验 Host 是标准
+// 防御 —— 重绑定后的请求 Host 必然是攻击者域名。
+//
+// 默认只放行回环名与显式绑定的地址；经局域网 IP / 反代域名访问时，用
+// APIGATEWAY_WEB_ALLOWED_HOSTS 追加（逗号分隔；"*" 关闭校验，仅在前面已有
+// 校验 Host 的认证反代时使用）。
+func webAllowedHosts(bindHost string) map[string]bool {
+	m := map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}
+	if h := strings.ToLower(strings.Trim(strings.TrimSpace(bindHost), "[]")); h != "" && h != "0.0.0.0" && h != "::" {
+		m[h] = true
+	}
+	for _, h := range strings.Split(os.Getenv("APIGATEWAY_WEB_ALLOWED_HOSTS"), ",") {
+		h = strings.ToLower(strings.Trim(strings.TrimSpace(h), "[]"))
+		if h != "" {
+			m[h] = true
+		}
+	}
+	return m
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// hostGuard 拒绝 Host 不在白名单内的请求（所有方法，含 GET）。
+func hostGuard(allowed map[string]bool, next http.Handler) http.Handler {
+	if allowed["*"] {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.ToLower(strings.Trim(host, "[]"))
+		if !allowed[host] {
+			logger.DefaultConsole().Warn("service", "[HOST] blocked request with unexpected Host header",
+				"method", r.Method, "path", r.URL.Path, "host", r.Host, "from", r.RemoteAddr)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error": "host not allowed: 如需经该地址访问面板，请把它加入环境变量 APIGATEWAY_WEB_ALLOWED_HOSTS",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// clientAuth 为代理端口加可选的下游密钥校验。keys 为空时原样放行（旧行为）。
+// /health 始终开放（容器健康检查用）。密钥可从 Authorization: Bearer、
+// x-api-key（Anthropic 客户端）、x-goog-api-key 或 ?key=（Gemini 客户端）携带。
+// 这些头只用于本地校验，转发上游时网关用自己的凭据重建请求，不会透传。
+func clientAuth(keys []string, next http.Handler) http.Handler {
+	if len(keys) == 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" || clientKeyOK(r, keys) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("WWW-Authenticate", `Bearer realm="api-gateway"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]string{
+				"message": "missing or invalid gateway API key",
+				"type":    "authentication_error",
+				"code":    "invalid_api_key",
+			},
+		})
+	})
+}
+
+func clientKeyOK(r *http.Request, keys []string) bool {
+	presented := []string{
+		strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")),
+		strings.TrimSpace(r.Header.Get("x-api-key")),
+		strings.TrimSpace(r.Header.Get("x-goog-api-key")),
+		strings.TrimSpace(r.URL.Query().Get("key")),
+	}
+	for _, p := range presented {
+		if p == "" {
+			continue
+		}
+		for _, k := range keys {
+			if subtle.ConstantTimeCompare([]byte(p), []byte(k)) == 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// redactToken 把 token 打码后再交给面板（GET 列表接口一律不回明文）。
+// 面板需要明文时（复制按钮）走 POST /api/keys/reveal 单取。
+func redactToken(t string) string {
+	if t == "" {
+		return ""
+	}
+	return maskToken(t)
+}
+
+// isRedactedToken 判断客户端回传的是不是打码值（maskToken 输出必含 "***"）。
+// 回写时遇到打码值一律视为"不修改"，绝不能把打码串当新 token 存进库。
+func isRedactedToken(t string) bool {
+	return strings.Contains(t, "***")
+}
+
+func redactKeys(keys []models.PlatformKey) {
+	for i := range keys {
+		keys[i].Token = redactToken(keys[i].Token)
+	}
+}
+
+func redactRAPIs(rapis []models.RAPIWithPlatform) {
+	for i := range rapis {
+		rapis[i].Token = redactToken(rapis[i].Token)
+		redactKeys(rapis[i].Keys)
+	}
 }
 
 // originGuard 拒绝跨站发起的写操作（CSRF）。
@@ -700,6 +887,8 @@ func createWebHandler() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write([]byte(dashboardHTML))
 	})
+	mux.HandleFunc("/assets/vue.global.prod.js", serveAsset(assetVueJS))
+	mux.HandleFunc("/assets/chart.umd.js", serveAsset(assetChartJS))
 
 	// 中心同步状态 + 手动刷新（设计 §5.1）。只读，定义类 CRUD 在代理端按需只读化。
 	mux.HandleFunc("/api/sync/state", handleSyncState)
@@ -729,6 +918,7 @@ func createWebHandler() http.Handler {
 			if rapis == nil {
 				rapis = []models.RAPIWithPlatform{}
 			}
+			redactRAPIs(rapis)
 			data, _ := json.Marshal(rapis)
 			w.Write(data)
 
@@ -1233,7 +1423,7 @@ func createWebHandler() http.Handler {
 		client := &http.Client{Timeout: 15 * time.Second}
 		httpReq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "", nil)
 		if apiformat.IsGoogleNativeBaseURL(platform.BaseURL) {
-			modelsURL := apiformat.BuildGoogleListModelsURL(platform.BaseURL, fetchToken)
+			modelsURL := apiformat.BuildGoogleListModelsURL(platform.BaseURL)
 			httpReq.URL, _ = url.Parse(modelsURL)
 			httpReq.Header.Set(apiformat.GoogleAPIKeyHeader, fetchToken)
 		} else {
@@ -1373,6 +1563,9 @@ func createWebHandler() http.Handler {
 			if platforms == nil {
 				platforms = []models.Platform{}
 			}
+			for i := range platforms {
+				platforms[i].Token = redactToken(platforms[i].Token)
+			}
 			data, _ := json.Marshal(platforms)
 			w.Write(data)
 
@@ -1393,6 +1586,7 @@ func createWebHandler() http.Handler {
 				writeJSONError(w, 500, err)
 				return
 			}
+			p.Token = redactToken(p.Token)
 			data, _ := json.Marshal(p)
 			w.Write(data)
 
@@ -1405,6 +1599,15 @@ func createWebHandler() http.Handler {
 			if err := validatePlatformInput(&p); err != nil {
 				writeJSONError(w, 400, err)
 				return
+			}
+			// GET 只回打码 token：客户端原样回写打码值时保留库中原值。
+			if isRedactedToken(p.Token) {
+				prev, err := store.A().GetPlatformByID(p.ID)
+				if err != nil {
+					writeJSONError(w, 404, fmt.Errorf("平台不存在"))
+					return
+				}
+				p.Token = prev.Token
 			}
 			if err := store.A().UpdatePlatform(&p); err != nil {
 				writeJSONError(w, 500, err)
@@ -1491,7 +1694,7 @@ func createWebHandler() http.Handler {
 			var modelsURL string
 			hreq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "", nil)
 			if googleNative {
-				modelsURL = apiformat.BuildGoogleListModelsURL(req.BaseURL, req.Token)
+				modelsURL = apiformat.BuildGoogleListModelsURL(req.BaseURL)
 				hreq.Header.Set(apiformat.GoogleAPIKeyHeader, req.Token)
 			} else {
 				modelsURL = apiformat.NormalizeModelsBaseURL(req.BaseURL) + "/v1/models"
@@ -1762,6 +1965,7 @@ func createWebHandler() http.Handler {
 			if keys == nil {
 				keys = []models.PlatformKey{}
 			}
+			redactKeys(keys)
 			data, _ := json.Marshal(keys)
 			w.Write(data)
 
@@ -1772,6 +1976,10 @@ func createWebHandler() http.Handler {
 				return
 			}
 			k.PlatformID = platformID
+			if isRedactedToken(k.Token) {
+				writeJSONError(w, 400, fmt.Errorf("token 看起来是打码值（含 ***），请填写完整密钥"))
+				return
+			}
 			// 新建默认启用：关闭是显式运维动作，走 toggle/编辑页。
 			k.Enabled = true
 			if err := store.A().AddPlatformKey(&k); err != nil {
@@ -1789,6 +1997,7 @@ func createWebHandler() http.Handler {
 						"platform_id", platformID, "recovered", len(rep.Recovered))
 				}
 			}
+			k.Token = redactToken(k.Token)
 			data, _ := json.Marshal(k)
 			w.Write(data)
 
@@ -1809,6 +2018,9 @@ func createWebHandler() http.Handler {
 				}
 				k.ID = kid
 				k.PlatformID = platformID
+				if isRedactedToken(k.Token) {
+					k.Token = "" // 打码值 = 不修改，走下面"保留库中原值"分支
+				}
 				if strings.TrimSpace(k.Token) == "" {
 					keys, err := store.A().GetPlatformKeys(platformID)
 					if err != nil {
@@ -1856,6 +2068,16 @@ func createWebHandler() http.Handler {
 				}
 			}
 			for i := range keys {
+				// 打码值 = 不修改：按 id 取回库中原值；找不到原值的打码 token 拒收，
+				// 绝不能把 "sk-xxxx***yyyy" 当新密钥存进库。
+				if isRedactedToken(keys[i].Token) {
+					prev, ok := byID[keys[i].ID]
+					if !ok || keys[i].ID <= 0 {
+						writeJSONError(w, 400, fmt.Errorf("第 %d 个 key 的 token 是打码值且无法对应已有密钥，请填写完整密钥", i+1))
+						return
+					}
+					keys[i].Token = prev.Token
+				}
 				if keys[i].ID > 0 {
 					if prev, ok := byID[keys[i].ID]; ok {
 						keys[i].FailureType = prev.FailureType
@@ -2101,6 +2323,7 @@ func createWebHandler() http.Handler {
 					writeJSONError(w, 500, err)
 					return
 				}
+				redactRAPIs(rapis)
 				data, _ := json.Marshal(rapis)
 				w.Write(data)
 			} else if r.Method == http.MethodPut {
@@ -2226,6 +2449,12 @@ func createWebHandler() http.Handler {
 		}
 		if updateModeName() == "container" {
 			http.Error(w, `{"error":"容器部署无法从面板更新，请在服务器执行 bash update.sh"}`, http.StatusConflict)
+			return
+		}
+		// 已在更新中就不要再假装"已触发"——第二次调用会被 applyUpdate 内部
+		// 的锁直接丢弃，但调用方看到的却会是一个成功响应。
+		if updateInProgress() {
+			writeJSONError(w, http.StatusConflict, errors.New("更新正在进行中，请稍候"))
 			return
 		}
 		// 本地直运时异步执行；脚本会重启服务，HTTP 响应未必能正常返回。
@@ -2503,6 +2732,37 @@ func createWebHandler() http.Handler {
 	// its platform name and the models it may serve (reverse of RAPI.key_ids),
 	// plus the key×model capability-block state so a broken key↔model pair shows
 	// in both the key and model views.
+	// POST /api/keys/reveal {"id": N} → {"token": "<明文>"}。列表接口只回打码
+	// token，面板"复制密钥"按钮按需单取。只收 POST：受 originGuard（同源）与
+	// hostGuard（防 DNS 重绑定）双重保护。
+	mux.HandleFunc("/api/keys/reveal", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+			return
+		}
+		var body struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body); err != nil || body.ID <= 0 {
+			writeJSONError(w, http.StatusBadRequest, errors.New(`请求体须为 {"id": <key id>}`))
+			return
+		}
+		keys, err := store.A().GetAllPlatformKeys()
+		if err != nil {
+			writeJSONError(w, 500, err)
+			return
+		}
+		for _, k := range keys {
+			if k.ID == body.ID {
+				_ = json.NewEncoder(w).Encode(map[string]string{"token": k.Token})
+				return
+			}
+		}
+		writeJSONError(w, http.StatusNotFound, errors.New("key not found"))
+	})
+
 	mux.HandleFunc("/api/keys", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method != http.MethodGet {
@@ -2590,6 +2850,7 @@ func createWebHandler() http.Handler {
 
 		out := make([]keyView, 0, len(keys))
 		for _, k := range keys {
+			k.Token = redactToken(k.Token)
 			ks, cooling := runtimeKeys[k.ID]
 			cooling = cooling && ks.Cooling
 			var recoverAt *time.Time
@@ -2674,6 +2935,23 @@ func createWebHandler() http.Handler {
 
 //go:embed dashboard.html
 var dashboardHTML string
+
+// 面板前端依赖随二进制分发（见 dashboard.html <head> 注释）。
+//
+//go:embed assets/vue.global.prod.js
+var assetVueJS []byte
+
+//go:embed assets/chart.umd.js
+var assetChartJS []byte
+
+func serveAsset(body []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write(body)
+	}
+}
 
 // trimRAPINaming trims whitespace from the unified naming fields.
 func trimRAPINaming(rapi *models.RAPI) {
@@ -2827,7 +3105,7 @@ func handleKeyProbe(w http.ResponseWriter, r *http.Request, platformID int64, ke
 	client := &http.Client{Timeout: 15 * time.Second}
 	httpReq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "", nil)
 	if apiformat.IsGoogleNativeBaseURL(platform.BaseURL) {
-		modelsURL := apiformat.BuildGoogleListModelsURL(platform.BaseURL, targetKey.Token)
+		modelsURL := apiformat.BuildGoogleListModelsURL(platform.BaseURL)
 		httpReq.URL, _ = url.Parse(modelsURL)
 		httpReq.Header.Set(apiformat.GoogleAPIKeyHeader, targetKey.Token)
 	} else {

@@ -81,6 +81,9 @@ func (s *LogStorage) InitTables() error {
 		CREATE INDEX IF NOT EXISTS idx_logs_rapi ON request_logs(selected_rapi);
 		CREATE INDEX IF NOT EXISTS idx_logs_status ON request_logs(status);
 		CREATE INDEX IF NOT EXISTS idx_logs_finish_reason ON request_logs(finish_reason);
+		-- log_events 只有外键没有索引：请求详情按 request_id 查、清理按 request_id
+		-- 子查询删，都会全表扫描（每个请求约 5 行事件）。老库首次启动会建一次索引。
+		CREATE INDEX IF NOT EXISTS idx_log_events_request ON log_events(request_id);
 	`)
 	if err != nil {
 		return err
@@ -104,29 +107,51 @@ func (s *LogStorage) InitTables() error {
 	return nil
 }
 
+// SaveSession 记录会话开始。ON CONFLICT DO NOTHING：会话的落库都是异步
+// goroutine，FinishSession 可能先于它执行（短连接），此时不能用开始时的
+// 快照把已写入的结束状态覆盖回去。
 func (s *LogStorage) SaveSession(session *Session) error {
 	_, err := s.db.Conn().Exec(`
-		INSERT OR REPLACE INTO sessions (id, client_ip, client_port, started_at, ended_at, total_requests, last_request_at)
+		INSERT INTO sessions (id, client_ip, client_port, started_at, ended_at, total_requests, last_request_at)
+		VALUES (?, ?, ?, ?, NULL, ?, ?)
+		ON CONFLICT(id) DO NOTHING
+	`, session.ID, session.ClientIP, session.ClientPort, session.StartedAt, session.TotalRequests, nullTime(session.LastRequestAt))
+	return err
+}
+
+// FinishSession 以 upsert 写入会话的最终状态（结束时间 + 请求数）。与
+// SaveSession 的执行先后无关：行不存在就整行插入，存在就更新结束字段。
+// 旧实现 EndSession 是纯 UPDATE，若它先于 INSERT 执行就静默落空，
+// ended_at 永远为空，清理条件也就永远匹配不到。
+func (s *LogStorage) FinishSession(session Session) error {
+	_, err := s.db.Conn().Exec(`
+		INSERT INTO sessions (id, client_ip, client_port, started_at, ended_at, total_requests, last_request_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, session.ID, session.ClientIP, session.ClientPort, session.StartedAt, session.EndedAt, session.TotalRequests, session.LastRequestAt)
+		ON CONFLICT(id) DO UPDATE SET
+			ended_at        = excluded.ended_at,
+			total_requests  = excluded.total_requests,
+			last_request_at = excluded.last_request_at
+	`, session.ID, session.ClientIP, session.ClientPort, session.StartedAt, session.EndedAt,
+		session.TotalRequests, nullTime(session.LastRequestAt))
 	return err
 }
 
-func (s *LogStorage) UpdateSessionRequestCount(sessionID string) error {
+// UpdateSessionStats 写入会话的累计请求数（绝对值，非 +1）。行还不存在时
+// 是 no-op —— 最终值由 FinishSession 兜底。
+func (s *LogStorage) UpdateSessionStats(sessionID string, totalRequests int, lastRequestAt time.Time) error {
 	_, err := s.db.Conn().Exec(`
-		UPDATE sessions SET 
-			total_requests = total_requests + 1,
-			last_request_at = ?
-		WHERE id = ?
-	`, time.Now(), sessionID)
+		UPDATE sessions SET total_requests = ?, last_request_at = ? WHERE id = ?
+	`, totalRequests, nullTime(lastRequestAt), sessionID)
 	return err
 }
 
-func (s *LogStorage) EndSession(sessionID string) error {
-	_, err := s.db.Conn().Exec(`
-		UPDATE sessions SET ended_at = ? WHERE id = ?
-	`, time.Now(), sessionID)
-	return err
+// nullTime 把零值时间写成 NULL，而不是 "0001-01-01"（字符串比较会让零值
+// 时间永远"早于"任何清理截止点）。
+func nullTime(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t
 }
 
 func (s *LogStorage) SaveRequestLog(log *RequestLog) error {
@@ -439,7 +464,10 @@ func (s *LogStorage) CleanupOldRecords(maxAgeDays int, maxRecords int) error {
 		return err
 	}
 
-	_, err = tx.Exec(`DELETE FROM sessions WHERE ended_at < ? AND total_requests = 0`, cutoffTime)
+	// 会话按开始时间过期。旧条件 "ended_at < ? AND total_requests = 0" 让所有
+	// 发过请求的会话永不删除，表无限增长。仍在线的超长连接即使被删，关闭时
+	// FinishSession 的 upsert 也会把它补回来。
+	_, err = tx.Exec(`DELETE FROM sessions WHERE started_at < ?`, cutoffTime)
 	if err != nil {
 		return err
 	}
@@ -451,6 +479,10 @@ func (s *LogStorage) CleanupOldRecords(maxAgeDays int, maxRecords int) error {
 			return err
 		}
 		_, err = tx.Exec(`DELETE FROM request_logs WHERE id NOT IN (SELECT id FROM request_logs ORDER BY timestamp DESC LIMIT ?)`, maxRecords)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`DELETE FROM sessions WHERE id NOT IN (SELECT id FROM sessions ORDER BY started_at DESC LIMIT ?)`, maxRecords)
 		if err != nil {
 			return err
 		}

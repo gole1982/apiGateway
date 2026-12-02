@@ -18,6 +18,12 @@ type StreamConverter struct {
 	model         string
 	flusher       interface{ Flush() }
 	writtenFrames int // number of data: frames actually sent to the client
+	// skippedFrames counts events that failed to parse/convert and were silently
+	// dropped (processEventBlock returns nil on a convert error so one bad chunk
+	// doesn't abort the whole stream). Exposed so the caller can log once after
+	// Run() instead of nothing at all — a silent drop here used to be invisible
+	// end to end, making "model X sometimes loses a sentence" unreproducible.
+	skippedFrames int
 
 	// OpenAI→Anthropic protocol state. message_start must be emitted exactly
 	// once and content_block_start must precede the first text delta; track
@@ -30,6 +36,19 @@ type StreamConverter struct {
 
 	// Gemini→OpenAI state: first chunk must carry role.
 	geminiFirstSent bool
+
+	// OpenAI→Gemini state: OpenAI streams a tool call as fragments (name in the
+	// first delta, arguments split across many). Gemini's functionCall carries a
+	// complete args object, so fragments are buffered per tool_calls[i].index and
+	// emitted once the choice finishes.
+	geminiToolCalls     map[int]*pendingToolCall
+	geminiToolCallOrder []int
+}
+
+// pendingToolCall accumulates one streamed OpenAI tool call.
+type pendingToolCall struct {
+	name string
+	args strings.Builder
 }
 
 // NewStreamConverter creates a converter for streaming SSE responses.
@@ -83,14 +102,19 @@ func (sc *StreamConverter) Run() error {
 }
 
 func (sc *StreamConverter) processEventBlock(lines []string) error {
-	var eventData string
+	// SSE allows one logical event to carry multiple "data:" lines, joined with
+	// "\n" (the spec's own line-splitting rule) — a long single-line JSON chunk
+	// never triggers this, but a multi-line payload (rare upstreams) used to
+	// silently keep only the LAST data line and drop the rest.
+	var dataLines []string
 	for _, line := range lines {
-		if strings.HasPrefix(line, "data: ") {
-			eventData = strings.TrimPrefix(line, "data: ")
-		} else if strings.HasPrefix(line, "data:") {
-			eventData = strings.TrimPrefix(line, "data:")
+		if v, ok := strings.CutPrefix(line, "data: "); ok {
+			dataLines = append(dataLines, v)
+		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLines = append(dataLines, v)
 		}
 	}
+	eventData := strings.Join(dataLines, "\n")
 
 	if eventData == "" {
 		return nil
@@ -124,7 +148,10 @@ func (sc *StreamConverter) processEventBlock(lines []string) error {
 	}
 
 	if err != nil {
-		// Skip unparseable chunks rather than aborting the stream.
+		// Skip unparseable chunks rather than aborting the stream — one bad chunk
+		// must not kill an otherwise-working response. Count it so the caller can
+		// surface a single log line after Run() (see skippedFrames / SkippedFrames).
+		sc.skippedFrames++
 		return nil
 	}
 	if converted == "" {
@@ -154,8 +181,20 @@ func (sc *StreamConverter) processEventBlock(lines []string) error {
 // A value of 0 after Run() means the upstream produced no convertible content.
 func (sc *StreamConverter) Written() int { return sc.writtenFrames }
 
+// SkippedFrames reports how many upstream SSE events failed to parse/convert
+// and were silently dropped rather than aborting the stream.
+func (sc *StreamConverter) SkippedFrames() int { return sc.skippedFrames }
+
+// writeSSE 写出一个 SSE 事件。SSE 规范里一个事件可以有多条 "data:" 行，
+// 接收端把它们按出现顺序用 "\n" 拼回原始内容；data 本身若含裸换行符
+// （例如同格式直通时原样转发了一个多行 data: 事件），绝不能当单行写出——
+// 裸换行后的内容会被当成不认识的字段名丢弃，客户端只收到截断的内容。
+// 这里反向拆行：每个 "\n" 分段各写一条 "data:" 行，用一个空行收尾。
 func (sc *StreamConverter) writeSSE(data string) {
-	fmt.Fprintf(sc.writer, "data: %s\n\n", data)
+	for _, line := range strings.Split(data, "\n") {
+		fmt.Fprintf(sc.writer, "data: %s\n", line)
+	}
+	fmt.Fprint(sc.writer, "\n")
 	sc.writtenFrames++
 	if sc.flusher != nil {
 		sc.flusher.Flush()
@@ -665,8 +704,22 @@ func (sc *StreamConverter) openaiChunkToGemini(data string) (string, error) {
 		return "", err
 	}
 
+	usageMeta := openaiUsageToGemini(chunk)
+
 	choices, ok := chunk["choices"].([]interface{})
 	if !ok || len(choices) == 0 {
+		// stream_options.include_usage: the final OpenAI chunk carries usage with
+		// an empty choices array. Forward it, or Gemini clients never see usage.
+		if usageMeta != nil {
+			return toJSON(map[string]interface{}{
+				"candidates": []interface{}{
+					map[string]interface{}{
+						"content": map[string]interface{}{"parts": []interface{}{}, "role": "model"},
+					},
+				},
+				"usageMetadata": usageMeta,
+			}), nil
+		}
 		return "", nil
 	}
 
@@ -677,6 +730,60 @@ func (sc *StreamConverter) openaiChunkToGemini(data string) (string, error) {
 	parts := make([]interface{}, 0)
 	if content, ok := delta["content"].(string); ok && content != "" {
 		parts = append(parts, map[string]interface{}{"text": content})
+	}
+
+	// Tool-call fragments: buffer, emit complete functionCall parts on finish.
+	hasToolFragment := false
+	if toolCalls, ok := delta["tool_calls"].([]interface{}); ok && len(toolCalls) > 0 {
+		hasToolFragment = true
+		if sc.geminiToolCalls == nil {
+			sc.geminiToolCalls = make(map[int]*pendingToolCall)
+		}
+		for _, tc := range toolCalls {
+			call, ok := tc.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			idx := 0
+			if f, ok := call["index"].(float64); ok {
+				idx = int(f)
+			}
+			p := sc.geminiToolCalls[idx]
+			if p == nil {
+				p = &pendingToolCall{}
+				sc.geminiToolCalls[idx] = p
+				sc.geminiToolCallOrder = append(sc.geminiToolCallOrder, idx)
+			}
+			if fn, ok := call["function"].(map[string]interface{}); ok {
+				if name := getString(fn, "name"); name != "" {
+					p.name = name
+				}
+				if args, ok := fn["arguments"].(string); ok {
+					p.args.WriteString(args)
+				}
+			}
+		}
+	}
+	if finishReason != "" && len(sc.geminiToolCallOrder) > 0 {
+		for _, idx := range sc.geminiToolCallOrder {
+			p := sc.geminiToolCalls[idx]
+			args := map[string]interface{}{}
+			if raw := strings.TrimSpace(p.args.String()); raw != "" {
+				if err := json.Unmarshal([]byte(raw), &args); err != nil {
+					// Malformed/truncated arguments: keep the raw text rather than drop the call.
+					args = map[string]interface{}{"_raw": raw}
+				}
+			}
+			parts = append(parts, map[string]interface{}{
+				"functionCall": map[string]interface{}{"name": p.name, "args": args},
+			})
+		}
+		sc.geminiToolCalls = nil
+		sc.geminiToolCallOrder = nil
+	}
+	// A fragment-only chunk has nothing to show a Gemini client yet.
+	if hasToolFragment && len(parts) == 0 && finishReason == "" && usageMeta == nil {
+		return "", nil
 	}
 
 	geminiFinish := ""
@@ -707,8 +814,39 @@ func (sc *StreamConverter) openaiChunkToGemini(data string) (string, error) {
 	if geminiFinish != "" {
 		geminiChunk["candidates"].([]interface{})[0].(map[string]interface{})["finishReason"] = geminiFinish
 	}
+	if usageMeta != nil {
+		geminiChunk["usageMetadata"] = usageMeta
+	}
 
 	return toJSON(geminiChunk), nil
+}
+
+// openaiUsageToGemini maps an OpenAI chunk's usage object to Gemini
+// usageMetadata, or returns nil when the chunk carries no usage.
+func openaiUsageToGemini(chunk map[string]interface{}) map[string]interface{} {
+	usage, ok := chunk["usage"].(map[string]interface{})
+	if !ok || len(usage) == 0 {
+		return nil
+	}
+	meta := map[string]interface{}{}
+	if v, ok := usage["prompt_tokens"]; ok {
+		meta["promptTokenCount"] = v
+	}
+	if v, ok := usage["completion_tokens"]; ok {
+		meta["candidatesTokenCount"] = v
+	}
+	if v, ok := usage["total_tokens"]; ok {
+		meta["totalTokenCount"] = v
+	}
+	if details, ok := usage["prompt_tokens_details"].(map[string]interface{}); ok {
+		if v, ok := details["cached_tokens"]; ok {
+			meta["cachedContentTokenCount"] = v
+		}
+	}
+	if len(meta) == 0 {
+		return nil
+	}
+	return meta
 }
 
 func toJSON(v interface{}) string {

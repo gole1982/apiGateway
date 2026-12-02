@@ -233,33 +233,33 @@ func TestAllKeysHardDead(t *testing.T) {
 
 func TestExtractUsageDetail(t *testing.T) {
 	tests := []struct {
-		name           string
-		body           string
+		name                        string
+		body                        string
 		wantIn, wantOut, wantCached int
 	}{
 		{
-			name: "openai plain json",
-			body: `{"id":"x","usage":{"prompt_tokens":100,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":60}}}`,
+			name:   "openai plain json",
+			body:   `{"id":"x","usage":{"prompt_tokens":100,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":60}}}`,
 			wantIn: 100, wantOut: 40, wantCached: 60,
 		},
 		{
-			name: "anthropic plain json",
-			body: `{"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":8,"cache_creation_input_tokens":2}}`,
+			name:   "anthropic plain json",
+			body:   `{"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":8,"cache_creation_input_tokens":2}}`,
 			wantIn: 10, wantOut: 5, wantCached: 10,
 		},
 		{
-			name: "gemini usageMetadata",
-			body: `{"candidates":[],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":120,"cachedContentTokenCount":300}}`,
+			name:   "gemini usageMetadata",
+			body:   `{"candidates":[],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":120,"cachedContentTokenCount":300}}`,
 			wantIn: 500, wantOut: 120, wantCached: 300,
 		},
 		{
-			name: "sse stream last usage frame wins",
-			body: "data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":90,\"prompt_tokens_details\":{\"cached_tokens\":150}}}\n\ndata: [DONE]\n\n",
+			name:   "sse stream last usage frame wins",
+			body:   "data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":90,\"prompt_tokens_details\":{\"cached_tokens\":150}}}\n\ndata: [DONE]\n\n",
 			wantIn: 200, wantOut: 90, wantCached: 150,
 		},
 		{
-			name: "empty body",
-			body: "",
+			name:   "empty body",
+			body:   "",
 			wantIn: 0, wantOut: 0, wantCached: 0,
 		},
 	}

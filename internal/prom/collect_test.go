@@ -45,7 +45,7 @@ func TestCollectEmptyRuntime(t *testing.T) {
 		"apigateway_up 1",
 		`apigateway_rapi{state="total"} 0`,
 		`apigateway_key{state="cooling"} 0`,
-		"apigateway_requests_total 0",
+		`apigateway_requests_total{result="success"} 0`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -112,10 +112,10 @@ func TestCollectCoolingRAPILabels(t *testing.T) {
 		},
 	}
 	out := Collect(rt)
-	if !strings.Contains(out, `apigateway_rapi_cooling{model="gpt-4o",reason="429 \"rate limit\""} 1`) {
-		t.Errorf("cooling sample for known model missing / reason not escaped:\n%s", out)
+	if !strings.Contains(out, `apigateway_rapi_cooling{model="gpt-4o",reason="rate_limit"} 1`) {
+		t.Errorf("cooling sample for known model missing / reason not classified:\n%s", out)
 	}
-	if !strings.Contains(out, `apigateway_rapi_cooling{model="unknown",reason="boom"} 1`) {
+	if !strings.Contains(out, `apigateway_rapi_cooling{model="unknown",reason="other"} 1`) {
 		t.Errorf("orphan RAPI snapshot should still be exposed:\n%s", out)
 	}
 	// 非冷却的不该出现。
@@ -127,16 +127,22 @@ func TestCollectCoolingRAPILabels(t *testing.T) {
 // TestCollectTrafficCounters 验证 counter 值原样透出。
 func TestCollectTrafficCounters(t *testing.T) {
 	out := Collect(Runtime{
+		StartTime: time.Unix(1700000000, 0),
 		Traffic: TrafficCounters{
-			TotalRequests: 100, SuccessRequests: 90, FailedRequests: 10,
+			SuccessRequests: 90, FailedRequests: 10, OtherRequests: 2,
 			InputTokens: 1000, OutputTokens: 500, CachedTokens: 200,
 			RetryTotal: 7, FallbackTotal: 3,
 		},
 	})
+	// 同名指标不能同时出无标签总量与分项（sum() 会翻倍）。
+	if strings.Contains(out, "\napigateway_requests_total ") {
+		t.Errorf("unlabeled apigateway_requests_total must not be emitted:\n%s", out)
+	}
 	for _, want := range []string{
-		"apigateway_requests_total 100",
+		"apigateway_process_start_time_seconds 1700000000",
 		`apigateway_requests_total{result="success"} 90`,
 		`apigateway_requests_total{result="failed"} 10`,
+		`apigateway_requests_total{result="other"} 2`,
 		`apigateway_tokens_total{kind="input"} 1000`,
 		`apigateway_tokens_total{kind="output"} 500`,
 		`apigateway_tokens_total{kind="cached"} 200`,
@@ -174,22 +180,24 @@ func TestCollectIsDeterministic(t *testing.T) {
 	}
 }
 
-// TestCollectCoolingReasonTruncated 锁住 reason 长度上限：reason 可能是整段
-// 错误响应，无限增长会让 /metrics 变成数 MB 的响应导致抓取超时。
-func TestCollectCoolingReasonTruncated(t *testing.T) {
-	long := strings.Repeat("错", 500)
-	rt := Runtime{
-		RAPIs: []models.RAPIWithPlatform{{ID: 1, Alias: "m", Enabled: true}},
-		Snap: scheduler.Snapshot{
-			RAPIs: []scheduler.RAPISnapshot{{ID: 1, Cooling: true, Reason: long}},
-		},
+// TestCoolingReasonBounded：reason label 只取有限分类值。原始错误文本做 label
+// 会让基数无界（同一模型的时间序列随错误文案不断换新），且可能把 MB 级
+// 错误响应塞进 /metrics。
+func TestCoolingReasonBounded(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{in: `upstream 429: {"error":"rate limit"}`, want: "rate_limit"},
+		{in: "[认证失败] upstream 401: bad key", want: "auth"},
+		{in: "[平台级] upstream 402: 余额不足", want: "billing"},
+		{in: "context deadline exceeded (timeout)", want: "timeout"},
+		{in: "所有 Key 不可用: expired", want: "keys_unavailable"},
+		{in: "empty stream", want: "empty_stream"},
+		{in: "upstream 503: overloaded", want: "upstream_5xx"},
+		{in: "", want: "unknown"},
+		{in: strings.Repeat("错", 500), want: "other"},
 	}
-	out := Collect(rt)
-	// 截断发生在 rune 边界，不得产生半个字符。
-	if strings.Contains(out, "�") {
-		t.Errorf("truncation split a multi-byte rune:\n%s", out)
-	}
-	if n := strings.Count(out, "错"); n != 120 {
-		t.Errorf("reason rune count = %d, want 120", n)
+	for _, c := range cases {
+		if got := coolingReasonClass(c.in); got != c.want {
+			t.Errorf("coolingReasonClass(%.40q) = %q, want %q", c.in, got, c.want)
+		}
 	}
 }

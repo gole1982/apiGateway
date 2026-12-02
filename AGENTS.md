@@ -142,3 +142,28 @@ CGO_ENABLED=0 go build -o /tmp/gateway ./cmd/gateway
 - **写 available 必须同步内存态**：失效后调 `proxyGateway.InvalidateRAPI(localID)`
   （请求持有的 rapis 快照可能是旧行，只改 DB 挡不住它），恢复后调 `RevalidateRAPI`
   （否则实体停在 Invalidated，DB 已是 available=1 也照样被 `PickAvailable` 跳过）。
+- **面板 Host 白名单（`hostGuard`）是防 DNS 重绑定的唯一闸**：重绑定后 Origin 与 Host 同为攻击者域名，
+  `originGuard` 的同源比对必然通过。默认只认 `localhost/127.0.0.1/::1` + 显式绑定地址，
+  其余用 `APIGATEWAY_WEB_ALLOWED_HOSTS` 追加（`*` 关闭，仅限前面有认证反代时）。对 GET 同样生效。
+- **面板 GET 接口一律回打码 token**（`redactToken`，`/api/rapis`、`/api/platforms`、`/api/platforms/{id}/keys`、
+  `/api/keys`、`/api/lapis/{id}/rapis`）。回写带打码值（含 `***`，`isRedactedToken`）= 不修改，绝不入库；
+  明文只经 `POST /api/keys/reveal` 单取。新增返回凭据的接口必须同样打码。
+- **`supabase.Store.ReplaceAll` 绝不能调 `s.changed()`**：调用方（`handleSyncPush` / `applyMerge→pushBackMerged`）
+  持有 `syncOpMu`，`onChanged` 是 `syncOnce(true)`，再取同一把锁即永久死锁（`TestReplaceAllDoesNotFireOnChanged`）。
+- **推送前本地读取必须全成功且平台非空**（`doSyncPushCore`）：ReplaceAll 第一步删光中心，读失败当空表推上去 = 清空中心。
+- **请求 context 结束不是上游故障**：`tryKeyForRAPI` 遇 `ctx.Err()` 直接返回、不标 key；两个 handler 见客户端断开回 499
+  （`statusClientClosedRequest`，只进日志/指标）。非流式整体截止回 504，只给当前节点记一次超时。
+- **合成 key（旧式 platform.token）ID = `-platformID`**：共用 -1 会让不同平台共享冷却。entity 层 id<=0 不落库。
+- **Google API key 只走 `x-goog-api-key` 头**，`BuildGoogleListModelsURL` 不再拼 `?key=`（URL 会进日志与错误信息）。
+- **代理端口可选下游鉴权**：`[proxy] client_keys` / `APIGATEWAY_CLIENT_KEYS`（环境变量优先）。为空不鉴权（旧行为）；
+  非空时除 `/health` 外全部校验。compose 健康检查因此改用 `/health`。
+- **`/metrics` 流量计数来自进程内单调计数器**（`logger.Counters()`），不再 SUM `request_logs`；重启归零，由
+  `apigateway_process_start_time_seconds` 标识。`apigateway_requests_total` 只出带 `result` 标签的分项（无无标签总量）；
+  `apigateway_rapi_cooling` 的 `reason` 只取有限分类（`coolingReasonClass`）。定义对象读 `db.Get()` 本地镜像。
+- **日志清理启动 1 分钟后先跑一次、之后每小时**（`CleanupInterval` 单位小时，默认 1）；保留上限
+  `[log] max_age_days / max_records`。`log_events` 不再重复存 `request_body`（`compactEventForStorage`），有 `request_id` 索引。
+  会话写库：开始 `ON CONFLICT DO NOTHING`、结束 `FinishSession` upsert（与异步先后无关），计数每 10 次落一次。
+- **面板前端依赖 vendored**：`internal/service/assets/`（Vue 3.5.46、Chart.js 4.6.2）`go:embed` 进二进制，
+  `/assets/*` 提供。升级时替换文件并改 `dashboard.html` 头部注释；不要改回 CDN。
+- **中心推送前备份 `settings.center_backup_latest` 已用本地主密钥加密**（`crypto.Decrypt` 后为 JSON）。
+

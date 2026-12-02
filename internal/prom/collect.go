@@ -2,6 +2,8 @@ package prom
 
 import (
 	"strconv"
+	"strings"
+	"time"
 
 	"gateway/internal/models"
 	"gateway/internal/scheduler"
@@ -18,15 +20,18 @@ type Runtime struct {
 	LAPIs     []models.LAPI
 	Keys      []models.PlatformKey
 	Snap      scheduler.Snapshot
-	// Traffic 来自 request_logs 的累计聚合（重启不归零，可当 counter）。
+	// StartTime 是进程启动时刻（apigateway_process_start_time_seconds），
+	// 让 Prometheus 识别 counter 随重启归零。零值不输出。
+	StartTime time.Time
+	// Traffic 是进程内单调递增的计数（logger.Counters），重启归零。
 	Traffic TrafficCounters
 }
 
-// TrafficCounters 是 request_logs 的一次性累计聚合。
+// TrafficCounters 是进程内单调递增的流量计数。
 type TrafficCounters struct {
-	TotalRequests   int64
 	SuccessRequests int64
 	FailedRequests  int64
+	OtherRequests   int64
 	InputTokens     int64
 	OutputTokens    int64
 	CachedTokens    int64
@@ -51,6 +56,9 @@ func Collect(rt Runtime) string {
 	_ = r.Gauge("apigateway_up", 1)
 	_ = r.Gauge("apigateway_port", float64(rt.ProxyPort), "name", "proxy")
 	_ = r.Gauge("apigateway_port", float64(rt.WebPort), "name", "web")
+	if !rt.StartTime.IsZero() {
+		_ = r.Gauge("apigateway_process_start_time_seconds", float64(rt.StartTime.Unix()))
+	}
 
 	// ---- 定义对象存量（gauge：随配置增删）----
 	rapiTotal, rapiEnabled, rapiAvailable := 0, 0, 0
@@ -99,6 +107,8 @@ func Collect(rt Runtime) string {
 	_ = r.Gauge("apigateway_key", float64(keyCooling), "state", "cooling")
 
 	// ---- 冷却中的 RAPI 逐个打点（带 model/reason 标签，便于告警定位到具体模型）----
+	// reason 只放有限的分类值（见 coolingReasonClass）：原始错误文本做 label
+	// 会让基数无界、同一模型的时间序列随错误文案不断换新。
 	aliasByID := make(map[int64]string, len(rt.RAPIs))
 	for _, ra := range rt.RAPIs {
 		aliasByID[ra.ID] = ra.Alias
@@ -114,7 +124,7 @@ func Collect(rt Runtime) string {
 			// 暂时取不到就静默丢掉，否则故障最需要信号的时候恰好没信号。
 			alias = "unknown"
 		}
-		_ = r.Gauge("apigateway_rapi_cooling", 1, "model", alias, "reason", truncate(rs.Reason, 120))
+		_ = r.Gauge("apigateway_rapi_cooling", 1, "model", alias, "reason", coolingReasonClass(rs.Reason))
 	}
 
 	// ---- 排队深度（请求等待可用 RAPI 的堆积量）----
@@ -122,10 +132,12 @@ func Collect(rt Runtime) string {
 		_ = r.Gauge("apigateway_queue_depth", float64(q.Count), "lapi_id", itoa64(q.LapiID))
 	}
 
-	// ---- 流量累计量（counter，来自 request_logs，重启不归零）----
-	_ = r.Counter("apigateway_requests_total", float64(rt.Traffic.TotalRequests))
+	// ---- 流量累计量（counter，进程内单调递增，重启归零）----
+	// 同名指标只出带 result 标签的分项：旧版同时输出无标签总量，sum() 会把
+	// 总量与分项一起加，结果翻倍。总量用 sum(apigateway_requests_total)。
 	_ = r.Counter("apigateway_requests_total", float64(rt.Traffic.SuccessRequests), "result", "success")
 	_ = r.Counter("apigateway_requests_total", float64(rt.Traffic.FailedRequests), "result", "failed")
+	_ = r.Counter("apigateway_requests_total", float64(rt.Traffic.OtherRequests), "result", "other")
 	_ = r.Counter("apigateway_tokens_total", float64(rt.Traffic.InputTokens), "kind", "input")
 	_ = r.Counter("apigateway_tokens_total", float64(rt.Traffic.OutputTokens), "kind", "output")
 	_ = r.Counter("apigateway_tokens_total", float64(rt.Traffic.CachedTokens), "kind", "cached")
@@ -133,6 +145,36 @@ func Collect(rt Runtime) string {
 	_ = r.Counter("apigateway_fallbacks_total", float64(rt.Traffic.FallbackTotal))
 
 	return r.Gather()
+}
+
+// coolingReasonClass 把冷却原因归成有限的几类，用作 label 值。
+func coolingReasonClass(reason string) string {
+	r := strings.ToLower(reason)
+	switch {
+	case r == "":
+		return "unknown"
+	case strings.Contains(r, "429") || strings.Contains(r, "rate limit") || strings.Contains(r, "限流"):
+		return "rate_limit"
+	case strings.Contains(r, "401") || strings.Contains(r, "认证") || strings.Contains(r, "unauthorized"):
+		return "auth"
+	case strings.Contains(r, "计费") || strings.Contains(r, "欠费") || strings.Contains(r, "余额") ||
+		strings.Contains(r, "积分") || strings.Contains(r, "billing") || strings.Contains(r, "quota") ||
+		strings.Contains(r, "402"):
+		return "billing"
+	case strings.Contains(r, "timeout") || strings.Contains(r, "超时") || strings.Contains(r, "deadline"):
+		return "timeout"
+	case strings.Contains(r, "all keys") || strings.Contains(r, "key 不可用") || strings.Contains(r, "无权访问"):
+		return "keys_unavailable"
+	case strings.Contains(r, "empty stream"):
+		return "empty_stream"
+	case strings.Contains(r, "convert"):
+		return "convert_error"
+	case strings.Contains(r, "upstream 5") || strings.Contains(r, " 50") || strings.Contains(r, "502") ||
+		strings.Contains(r, "503") || strings.Contains(r, "504"):
+		return "upstream_5xx"
+	default:
+		return "other"
+	}
 }
 
 // itoa / itoa64 是本包内的 strconv 薄封装。指标 label 的值必须是字符串，

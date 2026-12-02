@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -55,7 +56,7 @@ func handleLogLevel(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Level string `json:"level"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err)
 			return
 		}

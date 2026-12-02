@@ -17,6 +17,11 @@ services:
         VERSION: ${VERSION:-dev}
     container_name: api-gateway
     restart: unless-stopped
+    # 默认 stop_grace_period 是 10s，SIGTERM 发出 10s 后 Docker 直接 SIGKILL。
+    # 网关内部的体面关闭（等流式/SSE 请求跑完再落盘日志）本身最长就要约 12s
+    # （shutdownTimeout，见 internal/service/service.go），给够余量避免被
+    # Docker 抢先强杀打断最后一批日志的落盘。
+    stop_grace_period: 30s
     ports:
       - "9999:9999"   # OpenAI-compatible proxy
       # 面板只发布到宿主回环。**刻意不写成 "9998:9998"**：那样等于把一个
@@ -48,10 +53,18 @@ services:
       #
       # 在 .env（或 shell）里设置 64 位 hex：openssl rand -hex 32
       - APIGATEWAY_KEY=${APIGATEWAY_KEY:-}
+      # 代理端口（9999）下游访问密钥，逗号分隔。留空 = 不鉴权（旧行为）：任何
+      # 能连到 9999 的人都能消耗上游额度。设置后客户端须带
+      # Authorization: Bearer <key>（或 x-api-key / x-goog-api-key / ?key=）。
+      - APIGATEWAY_CLIENT_KEYS=${APIGATEWAY_CLIENT_KEYS:-}
+      # 面板 Host 白名单追加项（逗号分隔）。默认只认 localhost/127.0.0.1/::1，
+      # 用于防 DNS 重绑定；经局域网 IP 或反代域名访问面板时把它加进来。
+      - APIGATEWAY_WEB_ALLOWED_HOSTS=${APIGATEWAY_WEB_ALLOWED_HOSTS:-}
     # Health check (proxy endpoint)。必须用 CMD-SHELL：CMD 形式不经过 shell，
     # "||" 会被当成 wget 的字面参数导致检查恒失败。
+    # 用 /health 而不是 /status：后者要读库算统计，且启用下游密钥后需要鉴权。
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:9999/status || exit 1"]
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:9999/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

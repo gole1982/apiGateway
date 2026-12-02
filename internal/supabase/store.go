@@ -1095,7 +1095,11 @@ func (s *Store) ReplaceAll(local LocalSnapshot) (map[string]int, error) {
 		}
 	}
 
-	s.changed()
+	// 刻意不调 s.changed()：onChanged 是"写后 syncOnce(true) 拉回"，而
+	// ReplaceAll 的两个调用方（handleSyncPush / applyMerge→pushBackMerged）
+	// 都持有 syncOpMu，syncOnce 再取同一把锁即永久死锁 —— 卡死之后所有轮询、
+	// 手动刷新与管理模式下的面板写都会排在这把锁后面。两个调用方推送完都会
+	// 自行拉回对齐，这里无需（也不能）触发。
 
 	// 8) 读回中心各表行数（定义表小，select=id 全取后计数即可）。
 	counts := map[string]int{}

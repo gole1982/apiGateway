@@ -38,9 +38,9 @@ type CoolingRAPI struct {
 	LastFailure         time.Time `json:"last_failure"`
 	Invalidated         bool      `json:"invalidated"`
 	// Platform context for hierarchical alert display / click-through navigation.
-	PlatformID     int64  `json:"platform_id"`
-	PlatformName   string `json:"platform_name"`
-	KeyIDs         string `json:"key_ids,omitempty"` // RAPI's key pool whitelist (empty = all platform keys)
+	PlatformID   int64  `json:"platform_id"`
+	PlatformName string `json:"platform_name"`
+	KeyIDs       string `json:"key_ids,omitempty"` // RAPI's key pool whitelist (empty = all platform keys)
 }
 
 type CoolingKey struct {
@@ -48,10 +48,10 @@ type CoolingKey struct {
 	Reason    string    `json:"reason"`
 	RecoverAt time.Time `json:"recover_at"`
 	// Platform context for hierarchical alert display / click-through navigation.
-	PlatformID     int64  `json:"platform_id"`
-	PlatformName   string `json:"platform_name"`
-	Label          string `json:"label,omitempty"`
-	KeyIndex       int    `json:"key_index"`
+	PlatformID   int64  `json:"platform_id"`
+	PlatformName string `json:"platform_name"`
+	Label        string `json:"label,omitempty"`
+	KeyIndex     int    `json:"key_index"`
 }
 
 type ErrorRow struct {

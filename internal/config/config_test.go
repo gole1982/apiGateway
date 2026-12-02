@@ -126,3 +126,50 @@ func TestLoadFromCursorScopePassthrough(t *testing.T) {
 		t.Errorf("custom value should pass through, got %q", c2.KeyCursorScope)
 	}
 }
+
+// 下游密钥：配置文件逗号分隔，去空白去空项；环境变量优先；默认为空（不鉴权）。
+func TestClientKeys(t *testing.T) {
+	t.Setenv("APIGATEWAY_CLIENT_KEYS", "")
+	c, err := LoadFrom(writeCfg(t, "[proxy]\nclient_keys = a , ,b\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ClientKeys) != 2 || c.ClientKeys[0] != "a" || c.ClientKeys[1] != "b" {
+		t.Errorf("ClientKeys = %q, want [a b]", c.ClientKeys)
+	}
+
+	t.Setenv("APIGATEWAY_CLIENT_KEYS", "env-key")
+	c, err = LoadFrom(writeCfg(t, "[proxy]\nclient_keys = a\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ClientKeys) != 1 || c.ClientKeys[0] != "env-key" {
+		t.Errorf("ClientKeys = %q, want env override [env-key]", c.ClientKeys)
+	}
+
+	t.Setenv("APIGATEWAY_CLIENT_KEYS", "")
+	c, err = LoadFrom(writeCfg(t, "proxy_port = 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ClientKeys) != 0 {
+		t.Errorf("ClientKeys = %q, want empty by default", c.ClientKeys)
+	}
+	if c.LogMaxAgeDays != 30 || c.LogMaxRecords != 100000 {
+		t.Errorf("log retention = %d/%d, want 30/100000", c.LogMaxAgeDays, c.LogMaxRecords)
+	}
+	if !c.LogBodies {
+		t.Error("LogBodies default = false, want true (unchanged behavior unless explicitly disabled)")
+	}
+}
+
+// log_bodies = false 必须解析生效：这是给合规敏感部署用的"别落盘"开关。
+func TestLogBodiesDisabled(t *testing.T) {
+	c, err := LoadFrom(writeCfg(t, "[log]\nlog_bodies = false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.LogBodies {
+		t.Error("LogBodies = true, want false (log_bodies = false in config)")
+	}
+}

@@ -32,6 +32,42 @@ import (
 // 体积（长上下文 + 多模态 base64 通常 < 20 MiB），只拦恶意/异常流量。
 const maxProxyBodyBytes = 64 << 20
 
+// statusClientClosedRequest 是"客户端在响应前断开"的内部状态码（沿用 nginx 的
+// 499 约定）。只用于请求日志/指标区分取消与真实失败，从不写给客户端（连接已断）。
+const statusClientClosedRequest = 499
+
+// idleTimeoutReader 在连续 d 时间内没有读到任何字节时关闭底层 body，让卡死的
+// 上游流以读错误结束。d<=0 时不设看门狗（与旧行为一致）。
+type idleTimeoutReader struct {
+	rc    io.ReadCloser
+	d     time.Duration
+	timer *time.Timer
+}
+
+func newIdleTimeoutReader(rc io.ReadCloser, d time.Duration) *idleTimeoutReader {
+	r := &idleTimeoutReader{rc: rc, d: d}
+	if d > 0 {
+		r.timer = time.AfterFunc(d, func() { _ = rc.Close() })
+	}
+	return r
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if n > 0 && r.timer != nil {
+		r.timer.Reset(r.d)
+	}
+	return n, err
+}
+
+// Close 停掉看门狗并关闭 body；可重复调用。
+func (r *idleTimeoutReader) Close() error {
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	return r.rc.Close()
+}
+
 // keyModelBlock is the in-memory view of a key×model capability block: the
 // platform denied this key for this model. Expired blocks are ignored so the
 // pair is retried naturally and re-blocked on the next denial.
@@ -90,19 +126,29 @@ func NewProxyGatewayWithConfig(
 	schedulerCfg scheduler.Config,
 ) *ProxyGateway {
 	dialTimeout := time.Duration(dialTimeoutSec) * time.Second
+	respTimeout := time.Duration(responseTimeoutSec) * time.Second
+	if respTimeout <= 0 {
+		respTimeout = 300 * time.Second
+	}
 
 	transport := &http.Transport{
 		MaxIdleConns:        100,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: dialTimeout,
+		// 自定义 Transport 此前没设 Proxy，HTTPS_PROXY/HTTP_PROXY/NO_PROXY 环境变量
+		// 对上游转发完全不生效——网络需要代理才能访问 OpenAI/Google 的部署里，
+		// 这会让人摸不着头脑（curl 走代理能通，网关自己打却超时）。标准库默认
+		// Transport 本就读这些变量，这里显式带上以保持一致。
+		Proxy: http.ProxyFromEnvironment,
+		// 上游接受连接后迟迟不回响应头：流式请求没有 body 截止（见下方 httpClient
+		// 注释），缺这一条会一直挂到客户端自己放弃，而不是切到下一条 RAPI。
+		// 取 response_timeout_sec：慢速免费站首 token 可达 30-60s，流式响应头
+		// 通常与首帧同到，默认 300s 足够宽松。
+		ResponseHeaderTimeout: respTimeout,
 		DialContext: (&net.Dialer{
 			Timeout:   dialTimeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-	}
-	respTimeout := time.Duration(responseTimeoutSec) * time.Second
-	if respTimeout <= 0 {
-		respTimeout = 300 * time.Second
 	}
 
 	gw := &ProxyGateway{
@@ -447,9 +493,9 @@ func (g *ProxyGateway) probePlatform(ctx context.Context, p models.Platform, cli
 	var req *http.Request
 	var err error
 	if apiformat.IsGoogleNativeBaseURL(p.BaseURL) {
-		// Native Google Generative Language API: list models via /v1beta/models?key=
-		// with x-goog-api-key auth. The OpenAI path (/v1/models + Bearer) 404s/401s here.
-		modelsURL := apiformat.BuildGoogleListModelsURL(p.BaseURL, token)
+		// Native Google Generative Language API: list models via /v1beta/models
+		// with x-goog-api-key auth (key never goes into the URL — URLs end up in logs). The OpenAI path (/v1/models + Bearer) 404s/401s here.
+		modelsURL := apiformat.BuildGoogleListModelsURL(p.BaseURL)
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 		if err != nil {
 			return false, err.Error()
@@ -612,7 +658,7 @@ func (g *ProxyGateway) purgeExpiredBlock(keyID, rapiID int64) (string, bool) {
 
 // filterBlockedKeys drops keys that are capability-blocked for rapiID so they
 // are never tried for that model (each attempt would burn a 404). The synthetic
-// platform-token key (ID -1) is never blocked.
+// platform-token key (negative ID) is never blocked.
 func (g *ProxyGateway) filterBlockedKeys(keys []models.PlatformKey, rapiID int64) []models.PlatformKey {
 	out := make([]models.PlatformKey, 0, len(keys))
 	for _, k := range keys {
@@ -912,8 +958,15 @@ func (g *ProxyGateway) tryKeyForRAPI(
 	keys := rapi.Keys
 	// Fallback: if no credential keys loaded, use legacy platform.Token as a synthetic key.
 	if len(keys) == 0 {
+		// 合成 key 的 ID 按平台取负值：调度器按 key ID 建冷却实体，若所有旧式
+		// 平台共用 -1，A 平台的 429 会让 B 平台一起冷却。负值保证不与真实
+		// credential id 冲突，且 entity 层 id<=0 一律不落库。
+		syntheticID := -rapi.PlatformID
+		if syntheticID >= 0 {
+			syntheticID = -1
+		}
 		syntheticKey := models.PlatformKey{
-			ID:         -1,
+			ID:         syntheticID,
 			KeyIndex:   0,
 			PlatformID: rapi.PlatformID,
 			Token:      rapi.Token,
@@ -923,9 +976,14 @@ func (g *ProxyGateway) tryKeyForRAPI(
 	}
 
 	for {
+		// 请求 context 已结束（客户端断开 / 整体响应截止）：后面每把 key 都会
+		// 立刻失败，继续轮询只会把整池误标为故障。
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		// Re-filter each pass: a key denied on the previous iteration must not
 		// be retried within this request (each attempt would burn a 404). The
-		// synthetic platform-token key (ID -1) is never blocked.
+		// synthetic platform-token key (negative ID) is never blocked.
 		keys = g.filterBlockedKeys(keys, rapi.ID)
 		if len(keys) == 0 {
 			// Every key is capability-blocked for this model — escalate so the
@@ -950,6 +1008,11 @@ func (g *ProxyGateway) tryKeyForRAPI(
 
 		resp, _, doErr := g.doUpstreamRequest(ctx, rapi, effectiveURL, upstreamBody, token, requestID, retryCount, targetFormat, key.ID)
 		if doErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				// 失败源于请求 context 结束，与这把 key 无关：不标记、不换 key，
+				// 交给调用方按取消/超时处理。
+				return nil, ctxErr
+			}
 			isTimeout := isTimeoutError(doErr)
 			keyLog.Error("gateway", "[ERR] upstream request failed",
 				"do_error", doErr.Error(), "timeout", isTimeout)
@@ -1208,8 +1271,10 @@ func (g *ProxyGateway) handleStreamingRequest(w http.ResponseWriter, r *http.Req
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Transfer-Encoding", "chunked")
+	// 不手动设 Connection/Transfer-Encoding：标准库的 http.Server 自己按协议
+	// 协商分块传输，手写 "chunked" 对 HTTP/2 连接是无意义的（没有分块帧概念），
+	// 而 "Connection" 是逐跳头，HTTP/2 下设置它是协议违规，部分客户端/代理
+	// 会因此报错或丢弃响应。
 
 	responseCommitted := false
 
@@ -1296,6 +1361,12 @@ func (g *ProxyGateway) handleStreamingRequest(w http.ResponseWriter, r *http.Req
 		latencyMs := int(time.Since(startTime).Milliseconds())
 
 		if err != nil {
+			// 客户端已断开（"停止生成"/关页）：不是上游的错，绝不能计入 key/RAPI
+			// 失败——否则一次取消会把整条链路逐个打进冷却并刷失败通知。
+			if r.Context().Err() != nil {
+				rl.Info("gateway", "[INFO] client disconnected before upstream responded, stopping")
+				return fallbackUsed, statusClientClosedRequest
+			}
 			// Do not count failed attempts toward rate-limit/cost counters:
 			// a failure should not push the RAPI into HighCost or consume its
 			// RPM/RPH/RPD budget (only successful requests reflect real load).
@@ -1346,7 +1417,10 @@ func (g *ProxyGateway) handleStreamingRequest(w http.ResponseWriter, r *http.Req
 		const streamLogCapBytes = 32 * 1024
 		var streamLogBuf bytes.Buffer
 		var firstFrameAt time.Time
-		teeBody := io.TeeReader(resp.Body, &firstFrameRecorder{firstSeen: &firstFrameAt, next: &limitedWriter{w: &streamLogBuf, limit: streamLogCapBytes}})
+		// 流式读取的空闲看门狗：上游连续 responseTimeout 没有任何字节时关闭
+		// body，让卡死的流以读错误结束（尚未写出则重试下一条 RAPI）。
+		upBody := newIdleTimeoutReader(resp.Body, g.responseTimeout)
+		teeBody := io.TeeReader(upBody, &firstFrameRecorder{firstSeen: &firstFrameAt, next: &limitedWriter{w: &streamLogBuf, limit: streamLogCapBytes}})
 
 		if !needsConversion {
 			// Bug 8.3: Read synchronously — no goroutine needed.
@@ -1357,8 +1431,8 @@ func (g *ProxyGateway) handleStreamingRequest(w http.ResponseWriter, r *http.Req
 					// Check if client has disconnected before writing.
 					if r.Context().Err() != nil {
 						reqLog.Info("gateway", "[INFO] client disconnected during stream, stopping")
-						resp.Body.Close()
-						return fallbackUsed, http.StatusOK
+						upBody.Close()
+						return fallbackUsed, statusClientClosedRequest
 					}
 					responseCommitted = true
 					w.Write(buf[:n])
@@ -1391,9 +1465,15 @@ func (g *ProxyGateway) handleStreamingRequest(w http.ResponseWriter, r *http.Req
 			} else {
 				rl.Warn("gateway", "[WARN] stream conversion produced 0 frames, retrying")
 			}
+			// 之前解析失败的分片是静默丢弃的（一条坏 chunk 不该拖垮整条流），但
+			// 完全不留痕迹也排障不了"偶尔掉一句话"这类反馈。Run() 之后补一行
+			// 日志，不中断流程。
+			if n := converter.SkippedFrames(); n > 0 {
+				rl.Warn("gateway", "[WARN] stream had unparseable chunks, skipped", "count", n)
+			}
 		}
 
-		resp.Body.Close()
+		upBody.Close()
 
 		if g.log != nil {
 			// TTFT：流式首帧延迟。除首 token 延迟 = 总延迟 - TTFT，由消费端
@@ -1508,6 +1588,24 @@ func (g *ProxyGateway) handleNonStreamingRequest(w http.ResponseWriter, r *http.
 		latencyMs := int(time.Since(startTime).Milliseconds())
 
 		if err != nil {
+			// 客户端已断开：同流式路径，不计入任何失败。
+			if r.Context().Err() != nil {
+				rl.Info("gateway", "[INFO] client disconnected before upstream responded, stopping")
+				return fallbackUsed, statusClientClosedRequest
+			}
+			// 本请求的整体响应截止（response_timeout_sec）已到：剩余节点都会立刻
+			// 失败，继续轮询只会把它们全部误标。当前节点吃满了截止时间，按一次
+			// 超时失败计；其余节点不碰，直接回 504。
+			if reqCtx.Err() != nil {
+				const msg = "upstream response timeout"
+				rl.Error("gateway", "[FAIL] "+msg, "lapi", lapi.Alias, "latency_ms", latencyMs)
+				g.scheduler.MarkFailure(rapi.ID, time.Time{}, msg, true)
+				writeGatewayJSONError(w, http.StatusGatewayTimeout, msg, "timeout")
+				if g.log != nil {
+					g.log.RecordError(requestID, "Model "+rapi.Alias+" ["+rapi.PlatformName+"] "+msg, "UPSTREAM_RESPONSE")
+				}
+				return fallbackUsed, http.StatusGatewayTimeout
+			}
 			// Do not count failed attempts toward rate-limit/cost counters
 			// (see streaming path): only successful requests reflect real load.
 			if errors.Is(err, scheduler.ErrAllKeysUnavailable) {

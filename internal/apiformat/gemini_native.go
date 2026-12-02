@@ -38,9 +38,10 @@ func IsGoogleNativeBaseURL(baseURL string) bool {
 // BuildGoogleListModelsURL constructs the native Google list-models URL.
 // It strips any chat-completion/message suffix from baseURL first so that a
 // base configured as "https://generativelanguage.googleapis.com/v1beta" still
-// works. The API key is appended as ?key= (Google accepts both ?key= and the
-// x-goog-api-key header; we send both for robustness).
-func BuildGoogleListModelsURL(baseURL, apiKey string) string {
+// works. The API key is NOT put into the URL: callers send it via the
+// x-goog-api-key header only. A ?key= query leaks the secret into every log
+// line and error message that prints the URL (Go's client errors include it).
+func BuildGoogleListModelsURL(baseURL string) string {
 	u := strings.TrimRight(baseURL, "/")
 	// Strip known suffixes so we normalise to the API root, including an existing
 	// /v1beta path (we re-add it) and OpenAI-style suffixes (defensive: a misconfigured
@@ -58,11 +59,7 @@ func BuildGoogleListModelsURL(baseURL, apiKey string) string {
 			break
 		}
 	}
-	u += GoogleNativeListModelsPath
-	if apiKey != "" {
-		u += "?key=" + url.QueryEscape(apiKey)
-	}
-	return u
+	return u + GoogleNativeListModelsPath
 }
 
 // ParseGoogleListModelsResponse extracts model IDs from a native Google

@@ -454,3 +454,31 @@ func TestReplaceBindings(t *testing.T) {
 		t.Errorf("posted %d rows for empty KeyIDs, want 0", n)
 	}
 }
+
+// ReplaceAll 绝不能触发 onChanged：调用方持有 syncOpMu，而 onChanged 是
+// syncOnce(true)（要取同一把锁）—— 触发即死锁。这里用计数回调锁住：回归时
+// 测试直接失败，而不是挂死整个测试进程。
+func TestReplaceAllDoesNotFireOnChanged(t *testing.T) {
+	rt := newRouter()
+	srv := rt.serve(t)
+	var fired int
+	var mu sync.Mutex
+	s, err := New(Config{URL: srv.URL, ServiceKey: "k"}, func() {
+		mu.Lock()
+		fired++
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReplaceAll(LocalSnapshot{
+		Platforms: []models.Platform{{ID: 1, Name: "p", BaseURL: "https://example.com"}},
+	}); err != nil {
+		t.Fatalf("ReplaceAll: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fired != 0 {
+		t.Fatalf("ReplaceAll fired onChanged %d time(s); callers hold syncOpMu → deadlock", fired)
+	}
+}

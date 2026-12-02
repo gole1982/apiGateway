@@ -38,22 +38,32 @@ func handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rt := prom.Runtime{Version: Version, ProxyPort: runtimePorts.proxy, WebPort: runtimePorts.web}
-	rt.RAPIs, _ = store.A().GetRAPIs()
-	rt.LAPIs, _ = store.A().GetLAPIs()
-	rt.Keys, _ = store.A().GetAllPlatformKeys()
+	// 定义对象读本地镜像而非 store.A()：管理模式下后者是远端 Supabase，每次
+	// 抓取会多打 3 次中心请求；且调度器快照用的是本地 id，读中心 id 会让
+	// apigateway_rapi_cooling 的 model 标签对不上（AGENTS.md：两套 id 空间）。
+	if d := db.Get(); d != nil {
+		rt.RAPIs, _ = d.GetRAPIs()
+		rt.LAPIs, _ = d.GetLAPIs()
+		rt.Keys, _ = d.GetAllPlatformKeys()
+	}
 	if proxyGateway != nil {
 		rt.Snap = proxyGateway.Scheduler().Snapshot()
 	}
-	if totals, err := db.Get().GetTrafficTotals(); err == nil {
+	// 流量计数取进程内单调计数器，不再每次抓取全表 SUM request_logs：那会
+	// 在单连接 SQLite 上扫描整个日志库（含大 body 列），期间阻塞所有写入，
+	// 而该端点无认证、挂在 0.0.0.0 的代理端口上。
+	if logInstance != nil {
+		c := logInstance.Counters()
+		rt.StartTime = c.StartTime
 		rt.Traffic = prom.TrafficCounters{
-			TotalRequests:   totals.TotalRequests,
-			SuccessRequests: totals.SuccessRequests,
-			FailedRequests:  totals.FailedRequests,
-			InputTokens:     totals.InputTokens,
-			OutputTokens:    totals.OutputTokens,
-			CachedTokens:    totals.CachedTokens,
-			RetryTotal:      totals.RetryTotal,
-			FallbackTotal:   totals.FallbackTotal,
+			SuccessRequests: c.SuccessRequests,
+			FailedRequests:  c.FailedRequests,
+			OtherRequests:   c.OtherRequests,
+			InputTokens:     c.InputTokens,
+			OutputTokens:    c.OutputTokens,
+			CachedTokens:    c.CachedTokens,
+			RetryTotal:      c.RetryTotal,
+			FallbackTotal:   c.FallbackTotal,
 		}
 	}
 	// 采集失败（DB 还没建表等）不阻断响应：/metrics 返回部分指标远好于

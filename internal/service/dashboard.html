@@ -6,8 +6,11 @@
     <title>API 网关管理控制台</title>
     <!-- Fonts & Libraries -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/vue@3/dist/vue.global.prod.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Vue 3.5.46 / Chart.js 4.6.2 随二进制 go:embed 分发（internal/service/assets）：
+         面板能读写全部上游凭据，不能把脚本供应链交给未锁版本、无 SRI 的 CDN；
+         内网/离线环境也要能打开面板。升级时替换 assets/ 下文件并改这里的注释。 -->
+    <script src="/assets/vue.global.prod.js"></script>
+    <script src="/assets/chart.umd.js"></script>
     <style>
         /* MODERN GLASSMORPHISM DESIGN SYSTEM */
         :root {
@@ -2306,7 +2309,7 @@
                             </button>
                             <button v-if="keyDetail.failure_type === 2" class="btn btn-secondary btn-sm" @click="probeKeyFlat(keyDetail)" title="重置失败状态（会发探测请求验证 key 是否恢复）">重置状态</button>
                             <button class="btn btn-secondary btn-sm" @click="discoverKeyModels(keyDetail)" title="为该 Key 所属平台发现并导入上游模型">发现模型</button>
-                            <button class="btn btn-secondary btn-sm btn-icon" @click="copyToken(keyDetail.token)" title="复制密钥">
+                            <button class="btn btn-secondary btn-sm btn-icon" @click="copyKeyToken(keyDetail)" title="复制密钥">
                                 <svg style="width:13px;height:13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                             </button>
                             <button class="btn btn-primary btn-sm" @click="openKeyModal(keyDetail)">修改</button>
@@ -5052,6 +5055,23 @@
                 // exists in secure contexts (localhost/HTTPS), so when the dashboard is
                 // reached via a LAN IP the copy button used to throw silently. Fall back
                 // to execCommand('copy'), then to a manual-copy prompt.
+                // 列表接口只回打码 token（防 DNS 重绑定等读取面泄露全部凭据），
+                // 复制时按 id 向后端单独取明文（POST，受同源/Host 守卫保护）。
+                const copyKeyToken = async (k) => {
+                    if (!k || !k.id) { showToast('复制失败', '该 Key 无 Token', 'error'); return; }
+                    try {
+                        const r = await fetch('/api/keys/reveal', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ id: k.id })
+                        });
+                        const d = await r.json().catch(() => ({}));
+                        if (!r.ok || !d.token) { showToast('复制失败', d.error || '无法读取密钥', 'error'); return; }
+                        await copyToken(d.token);
+                    } catch (e) {
+                        showToast('复制失败', '无法读取密钥', 'error');
+                    }
+                };
                 const copyToken = async (token) => {
                     if (!token) { showToast('复制失败', '该 Key 无 Token', 'error'); return; }
                     try {
@@ -7233,6 +7253,7 @@
                     // Modals toggle & save
                     maskToken, formatKeyExpiry, isKeyExpired,
                     copyToken,
+                    copyKeyToken,
                     platformModal, openPlatformModal, closePlatformModal, savePlatform, deletePlatform, togglePlatform, restorePlatform, fetchPlatformModels,
                     rapiModal, openRapiModal, closeRapiModal, saveRapi, deleteRapi, toggleRapi, restoreRapi,
                     testRapiInPlayground,

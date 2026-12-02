@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -148,10 +151,31 @@ func doCheck() {
 
 // fetchLatestRelease 从 GitHub 拉最新 tag + release 说明。
 // 返回 tag 名（带 v 前缀）、release body、release URL。
+// fetchLatestRelease 取最新版本号 + release 说明。
+//
+// 权威来源是 releases/latest：ci.yml 的 tag job 每次 push master 都打新 tag，
+// release job 紧跟着用同一个 tag 建 GitHub Release（softprops/action-gh-release），
+// 所以两者总是同步存在。releases/latest 按发布时间排序，不受 tag 名字符串
+// 顺序影响（之前直接取 tags[0]：GitHub tags API 不保证按名称排序，
+// v1.9.x → v1.10.x 这类小版本进位会被它当成"变小"误判）。
+//
+// 只有 releases/latest 返回非 200（历史仓库有 tag 但从未建过 release）时才
+// 退回 tags 列表，且退回路径按 compareVersions 取最大值，而不是信任数组顺序。
 func fetchLatestRelease() (tag, body, url string, err error) {
 	client := &http.Client{Timeout: requestTimeout}
 
-	// 1. 取最新 tag 名
+	releaseResp, rerr := client.Get(githubReleaseURL)
+	if rerr == nil {
+		defer releaseResp.Body.Close()
+		if releaseResp.StatusCode == 200 {
+			var rel githubRelease
+			if json.NewDecoder(io.LimitReader(releaseResp.Body, 1<<20)).Decode(&rel) == nil && rel.TagName != "" {
+				return rel.TagName, rel.Body, rel.HTMLURL, nil
+			}
+		}
+	}
+
+	// 退回：无 release 时从 tags 列表里按版本号取最大值。
 	resp, err := client.Get(githubTagsURL)
 	if err != nil {
 		return "", "", "", fmt.Errorf("获取 tags 失败: %w", err)
@@ -161,28 +185,20 @@ func fetchLatestRelease() (tag, body, url string, err error) {
 		return "", "", "", fmt.Errorf("tags API 返回 HTTP %d", resp.StatusCode)
 	}
 	var tags []githubTag
-	if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tags); err != nil {
 		return "", "", "", fmt.Errorf("解析 tags 响应失败: %w", err)
 	}
 	if len(tags) == 0 {
 		return "", "", "", fmt.Errorf("仓库没有任何 tag")
 	}
-	tag = tags[0].Name // 例如 "v1.6.20261004"
-
-	// 2. 取对应 release（可能有也可能没有）
-	releaseResp, err := client.Get(githubReleaseURL)
-	if err != nil {
-		// release 拉不到不影响版本对比，只记日志。
-		return tag, "", "", nil
-	}
-	defer releaseResp.Body.Close()
-	if releaseResp.StatusCode == 200 {
-		var rel githubRelease
-		if json.NewDecoder(releaseResp.Body).Decode(&rel) == nil {
-			return tag, rel.Body, rel.HTMLURL, nil
+	tag = tags[0].Name
+	best := normalizeVersion(tag)
+	for _, t := range tags[1:] {
+		if v := normalizeVersion(t.Name); compareVersions(v, best) > 0 {
+			best = v
+			tag = t.Name
 		}
 	}
-
 	return tag, "", "", nil
 }
 
@@ -196,10 +212,13 @@ func fetchCommits(from, to string) []CommitInfo {
 
 	client := &http.Client{Timeout: requestTimeout}
 	resp, err := client.Get(url)
-	if err != nil || resp.StatusCode != 200 {
+	if err != nil {
 		return nil
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() // 非 200 分支此前漏了 Close，连接会一直占着
+	if resp.StatusCode != 200 {
+		return nil
+	}
 
 	var cmp struct {
 		Commits []struct {
@@ -212,7 +231,7 @@ func fetchCommits(from, to string) []CommitInfo {
 			} `json:"commit"`
 		} `json:"commits"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&cmp) != nil {
+	if json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&cmp) != nil {
 		return nil
 	}
 
@@ -302,6 +321,15 @@ func updateModeName() string {
 	return "local"
 }
 
+// updateInProgress 供 handler 在真正触发前快速判断，避免对一个已在跑的更新
+// 仍回 {"accepted":true}——那会让用户以为点了第二次也生效，实际上
+// applyUpdate 内部会直接丢弃这第二次调用。
+func updateInProgress() bool {
+	updateMu.RLock()
+	defer updateMu.RUnlock()
+	return updateState == "updating"
+}
+
 // applyUpdate 执行版本更新。
 //
 // 容器镜像只包含 /app/gateway，既没有 bash/update.sh，也不能直接访问宿主机。
@@ -341,9 +369,19 @@ func applyUpdate() error {
 	updateCtrl = cancel
 	updateMu.Unlock()
 
-	// 宿主机直运时执行仓库根目录的 update.sh。
-	// 脚本会重建/重启服务，当前进程可能被杀掉，所以 HTTP 响应未必能正常返回。
-	cmd := exec.CommandContext(ctx, "bash", "update.sh")
+	// 宿主机直运时执行仓库根目录的 update.sh。脚本路径按可执行文件所在目录
+	// 解析，不依赖进程的当前工作目录——用服务管理器/计划任务启动时 cwd 常常
+	// 不是仓库根目录（proxy.cfg 的加载走的也是这同一条约定：与 gateway.exe
+	// 同目录）。拿不到可执行文件路径时退回旧的相对路径行为。
+	scriptDir := "."
+	if exePath, eerr := os.Executable(); eerr == nil {
+		scriptDir = filepath.Dir(exePath)
+	} else {
+		logger.DefaultConsole().Warn("service", "[UPDATE] os.Executable 失败，update.sh 按进程当前目录解析",
+			"error", eerr.Error())
+	}
+	cmd := exec.CommandContext(ctx, "bash", filepath.Join(scriptDir, "update.sh"))
+	cmd.Dir = scriptDir
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		outputText := strings.TrimSpace(string(output))

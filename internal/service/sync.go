@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	"gateway/internal/bundle"
 	"gateway/internal/config"
+	"gateway/internal/crypto"
 	"gateway/internal/db"
 	"gateway/internal/logger"
 	"gateway/internal/store"
@@ -793,21 +795,47 @@ func doSyncPushCore(sup *supabase.Store) (map[string]int, error) {
 	if d == nil {
 		return nil, errors.New("db not ready")
 	}
-	platforms, _ := d.GetPlatforms()
-	keys, _ := d.GetAllPlatformKeys()
-	rapis, _ := d.GetRAPIs()
-	lapis, _ := d.GetLAPIs()
-	orders, _ := d.GetAllLAPIRAPIOrders()
+	// 本地读取必须全部成功才允许推送：ReplaceAll 第一步就是删光中心六张表，
+	// 任何一次读失败（如 SQLite busy 超时）被当成"空表"推上去，中心即被清空。
+	platforms, err := d.GetPlatforms()
+	if err != nil {
+		return nil, fmt.Errorf("读取本地平台失败，已中止推送: %w", err)
+	}
+	keys, err := d.GetAllPlatformKeys()
+	if err != nil {
+		return nil, fmt.Errorf("读取本地凭据失败，已中止推送: %w", err)
+	}
+	rapis, err := d.GetRAPIs()
+	if err != nil {
+		return nil, fmt.Errorf("读取本地模型失败，已中止推送: %w", err)
+	}
+	lapis, err := d.GetLAPIs()
+	if err != nil {
+		return nil, fmt.Errorf("读取本地接口失败，已中止推送: %w", err)
+	}
+	orders, err := d.GetAllLAPIRAPIOrders()
+	if err != nil {
+		return nil, fmt.Errorf("读取本地路由链失败，已中止推送: %w", err)
+	}
+	// 与拉取方向 ApplyBundle 的防误删守卫对称：空定义集绝不覆盖中心。
+	if len(platforms) == 0 {
+		return nil, errors.New("本地没有任何平台定义，拒绝用空数据覆盖中心（防误删）")
+	}
 
 	// 覆盖前自动备份当前中心快照（best-effort）：ReplaceAll 非原子，中途失败
 	// 会把中心留在部分状态；有备份即可人工/脚本恢复。备份失败只告警不阻断推送。
+	// 快照含中心明文 token，用本地主密钥加密后再落 settings（与本地其它 token
+	// 一致；解密：crypto.Decrypt(settings.center_backup_latest)）。
 	if snap, berr := sup.DumpAll(); berr == nil {
 		if payload, merr := json.Marshal(map[string]any{
 			"backed_up_at": time.Now().Format(time.RFC3339),
 			"tables":       snap,
 		}); merr == nil {
-			if serr := d.SetSetting("center_backup_latest", string(payload)); serr == nil {
-				sbSystemLog("info", "推送前已备份中心快照（settings.center_backup_latest）")
+			enc, eerr := crypto.Encrypt(string(payload))
+			if eerr != nil {
+				sbSystemLog("warn", "中心快照备份加密失败（不阻断推送，未写入备份）: "+eerr.Error())
+			} else if serr := d.SetSetting("center_backup_latest", enc); serr == nil {
+				sbSystemLog("info", "推送前已备份中心快照（settings.center_backup_latest，已加密）")
 			} else {
 				sbSystemLog("warn", "中心快照备份写入失败（不阻断推送）: "+serr.Error())
 			}
@@ -835,7 +863,7 @@ func doSyncPushCore(sup *supabase.Store) (map[string]int, error) {
 // 管理模式直接用激活中的中心 Store；代理模式下若中心 key 可写（面板存了
 // secret key 但管理模式未激活等），用一次性 Store 回推，不切换运行模式。
 // 只读 key 一律 403。覆盖前自动把当前中心快照备份到
-// settings.center_backup_latest（含 token 密文，可据此人工/脚本回滚）。成功后
+// settings.center_backup_latest（整份以本地主密钥加密，可据此人工/脚本回滚）。成功后
 // syncOnce(true) 拉回刷新本地镜像（id 对齐 + 应用版本号）。返回新中心/本地各表行数。
 func handleSyncPush(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")

@@ -9,15 +9,34 @@ import (
 
 // ---- helpers ----------------------------------------------------------------
 
-// collectSSEFrames parses "data: ...\n\n" lines from raw SSE output.
+// collectSSEFrames 解析原始 SSE 输出，还原成"每个事件一条"的帧列表——
+// 与 writeSSE 的编码对称：一个事件允许多条 "data:" 行，用空行收尾；
+// 接收端把同一事件内的多条 "data:" 行按出现顺序以 "\n" 拼回原始内容
+// （SSE 规范的标准行为，EventSource 也是这么做的）。此前这里把每条
+// "data:" 行当成独立的一帧，一旦 writeSSE 为含裸换行的内容正确拆成多行，
+// 这个旧实现就会把一个事件误判成两帧。
 func collectSSEFrames(raw string) []string {
 	var frames []string
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if strings.HasPrefix(line, "data: ") {
-			frames = append(frames, strings.TrimPrefix(line, "data: "))
+	var cur []string
+	flush := func() {
+		if len(cur) > 0 {
+			frames = append(frames, strings.Join(cur, "\n"))
+			cur = nil
 		}
 	}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			flush()
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "data: "); ok {
+			cur = append(cur, v)
+		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
+			cur = append(cur, v)
+		}
+	}
+	flush()
 	return frames
 }
 
@@ -655,5 +674,96 @@ func TestGeminiToOpenAINoSpuriousDONEOnContentChunk(t *testing.T) {
 		if f == "[DONE]" {
 			t.Errorf("Gemini→OpenAI: [DONE] must not appear for a content-only chunk; got frames: %v", frames)
 		}
+	}
+}
+
+// OpenAI→Gemini：分片的 tool_calls 必须在结束时合成为完整的 functionCall
+// （args 为对象），否则 Gemini 客户端的函数调用会静默失效。
+func TestOpenAIToGeminiToolCallsAssembled(t *testing.T) {
+	input := "" +
+		"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\"}}]},\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Paris\\\"}\"}}]},\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+
+	frames, _ := runConverter(t, input, FormatOpenAI, FormatGemini)
+	if len(frames) != 1 {
+		t.Fatalf("expected 1 Gemini frame (fragments buffered until finish); got %d: %v", len(frames), frames)
+	}
+	var obj map[string]interface{}
+	if err := json.Unmarshal([]byte(frames[0]), &obj); err != nil {
+		t.Fatalf("frame not valid JSON: %v", err)
+	}
+	cand := obj["candidates"].([]interface{})[0].(map[string]interface{})
+	parts := cand["content"].(map[string]interface{})["parts"].([]interface{})
+	if len(parts) != 1 {
+		t.Fatalf("parts = %v, want exactly one functionCall", parts)
+	}
+	fc, ok := parts[0].(map[string]interface{})["functionCall"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("parts[0] = %v, want functionCall", parts[0])
+	}
+	if fc["name"] != "get_weather" {
+		t.Errorf("functionCall.name = %v, want get_weather", fc["name"])
+	}
+	args, _ := fc["args"].(map[string]interface{})
+	if args["city"] != "Paris" {
+		t.Errorf("functionCall.args = %v, want {city: Paris}", fc["args"])
+	}
+	if cand["finishReason"] != "STOP" {
+		t.Errorf("finishReason = %v, want STOP", cand["finishReason"])
+	}
+}
+
+// OpenAI→Gemini：include_usage 的末尾 chunk（choices 为空）要转成 usageMetadata。
+func TestOpenAIToGeminiUsageForwarded(t *testing.T) {
+	input := "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+	frames, _ := runConverter(t, input, FormatOpenAI, FormatGemini)
+	if len(frames) != 1 {
+		t.Fatalf("expected 1 usage frame; got %d: %v", len(frames), frames)
+	}
+	var obj map[string]interface{}
+	if err := json.Unmarshal([]byte(frames[0]), &obj); err != nil {
+		t.Fatalf("frame not valid JSON: %v", err)
+	}
+	um, ok := obj["usageMetadata"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("usageMetadata missing: %v", obj)
+	}
+	if um["promptTokenCount"] != float64(11) || um["candidatesTokenCount"] != float64(7) || um["totalTokenCount"] != float64(18) {
+		t.Errorf("usageMetadata = %v, want 11/7/18", um)
+	}
+}
+
+// SSE 允许一个事件携带多行 "data:"，按规范以 "\n" 拼接——此前只保留最后一行，
+// 丢掉前面几行会把合法的多行 JSON 截断成解析失败。
+func TestMultiLineDataEventJoined(t *testing.T) {
+	input := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\n" +
+		"data: \"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"
+
+	frames, _ := runConverter(t, input, FormatOpenAI, FormatOpenAI) // 同格式直通，验证拼接后仍是合法 JSON
+	if len(frames) != 1 {
+		t.Fatalf("expected 1 frame; got %d: %v", len(frames), frames)
+	}
+	var obj map[string]interface{}
+	if err := json.Unmarshal([]byte(frames[0]), &obj); err != nil {
+		t.Fatalf("joined multi-line data is not valid JSON: %v\nframe: %s", err, frames[0])
+	}
+}
+
+// 解析失败的分片被跳过时必须计数，供调用方记一行日志——完全静默排不了障。
+func TestSkippedFramesCounted(t *testing.T) {
+	input := "data: {not json}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+	var buf bytes.Buffer
+	sc := NewStreamConverter(strings.NewReader(input), &buf, FormatAnthropic, FormatOpenAI, "m")
+	if err := sc.Run(); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if sc.SkippedFrames() != 1 {
+		t.Errorf("SkippedFrames() = %d, want 1", sc.SkippedFrames())
+	}
+	if sc.Written() != 1 {
+		t.Errorf("Written() = %d, want 1 (the valid chunk must still go through)", sc.Written())
 	}
 }

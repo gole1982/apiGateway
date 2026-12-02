@@ -12,9 +12,17 @@ import (
 
 type SessionTracker struct {
 	sessions map[net.Conn]*Session
-	mu       sync.RWMutex
-	logger   *Logger
+	// byID 是 sessions 的反向索引：InjectSessionID 每个请求都要按 id 找会话，
+	// 旧实现持写锁线性遍历全部在线连接。
+	byID   map[string]*Session
+	mu     sync.RWMutex
+	logger *Logger
 }
+
+// sessionStatsFlushEvery：会话请求计数每累计这么多次落一次库（首个请求也落）。
+// 旧实现每个请求起一个 goroutine 做 UPDATE，压力大时在单连接 SQLite 上排长队；
+// 最终值由连接关闭时的 FinishSession 写准。
+const sessionStatsFlushEvery = 10
 
 type contextKey string
 
@@ -23,6 +31,7 @@ const sessionIDKey contextKey = "sessionID"
 func NewSessionTracker(logger *Logger) *SessionTracker {
 	return &SessionTracker{
 		sessions: make(map[net.Conn]*Session),
+		byID:     make(map[string]*Session),
 		logger:   logger,
 	}
 }
@@ -42,12 +51,15 @@ func (t *SessionTracker) ensureSessionLocked(conn net.Conn) *Session {
 		TotalRequests: 0,
 	}
 	t.sessions[conn] = s
+	t.byID[s.ID] = s
 	if t.logger != nil && t.logger.Storage != nil {
 		// 后台落库：失败只记日志（会话跟踪不能因为日志库阻塞连接建立）。
+		// 传快照副本：goroutine 执行时 s 可能已被并发修改。
+		snap := *s
 		go func() {
-			if err := t.logger.Storage.SaveSession(s); err != nil {
+			if err := t.logger.Storage.SaveSession(&snap); err != nil {
 				DefaultConsole().Warn("logger", "[SESSION] save session failed",
-					"session_id", s.ID, "error", err.Error())
+					"session_id", snap.ID, "error", err.Error())
 			}
 		}()
 	}
@@ -66,14 +78,16 @@ func (t *SessionTracker) OnConnState(conn net.Conn, state http.ConnState) {
 		if session, ok := t.sessions[conn]; ok {
 			session.EndedAt = time.Now()
 			if t.logger != nil && t.logger.Storage != nil {
-				go func(id string) {
-					if err := t.logger.Storage.EndSession(id); err != nil {
+				// upsert 最终状态，与 SaveSession 的先后无关（见 FinishSession）。
+				go func(snap Session) {
+					if err := t.logger.Storage.FinishSession(snap); err != nil {
 						DefaultConsole().Warn("logger", "[SESSION] end session failed",
-							"session_id", id, "error", err.Error())
+							"session_id", snap.ID, "error", err.Error())
 					}
-				}(session.ID)
+				}(*session)
 			}
 			delete(t.sessions, conn)
+			delete(t.byID, session.ID)
 		}
 	}
 }
@@ -123,20 +137,18 @@ func (t *SessionTracker) InjectSessionID(r *http.Request) (sessionID string, sta
 	// Increment request count for this session (best-effort, not from conn lookup)
 	// Must use Lock (not RLock) because we mutate TotalRequests and LastRequestAt.
 	t.mu.Lock()
-	for _, session := range t.sessions {
-		if session.ID == sessionID {
-			session.TotalRequests++
-			session.LastRequestAt = time.Now()
-			stable = true
-			if t.logger != nil && t.logger.Storage != nil {
-				go func(id string) {
-					if err := t.logger.Storage.UpdateSessionRequestCount(id); err != nil {
-						DefaultConsole().Warn("logger", "[SESSION] update request count failed",
-							"session_id", id, "error", err.Error())
-					}
-				}(session.ID)
-			}
-			break
+	if session, ok := t.byID[sessionID]; ok {
+		session.TotalRequests++
+		session.LastRequestAt = time.Now()
+		stable = true
+		if t.logger != nil && t.logger.Storage != nil &&
+			(session.TotalRequests == 1 || session.TotalRequests%sessionStatsFlushEvery == 0) {
+			go func(id string, total int, at time.Time) {
+				if err := t.logger.Storage.UpdateSessionStats(id, total, at); err != nil {
+					DefaultConsole().Warn("logger", "[SESSION] update request count failed",
+						"session_id", id, "error", err.Error())
+				}
+			}(session.ID, session.TotalRequests, session.LastRequestAt)
 		}
 	}
 	t.mu.Unlock()

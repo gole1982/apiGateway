@@ -215,4 +215,3 @@ func hexOf(b []byte) string {
 	}
 	return string(out)
 }
-

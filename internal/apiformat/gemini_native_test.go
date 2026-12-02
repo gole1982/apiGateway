@@ -23,15 +23,16 @@ func TestIsGoogleNativeBaseURL(t *testing.T) {
 }
 
 func TestBuildGoogleListModelsURL(t *testing.T) {
-	got := BuildGoogleListModelsURL("https://generativelanguage.googleapis.com/v1beta", "my key?=x")
-	want := "https://generativelanguage.googleapis.com/v1beta/models?key=my+key%3F%3Dx"
+	// API key 绝不进 URL（只走 x-goog-api-key 头）：URL 会被打进日志和错误信息。
+	got := BuildGoogleListModelsURL("https://generativelanguage.googleapis.com/v1beta")
+	want := "https://generativelanguage.googleapis.com/v1beta/models"
 	if got != want {
 		t.Errorf("BuildGoogleListModelsURL = %q, want %q", got, want)
 	}
 
 	// A base URL with extra path suffix should be normalised back to /v1beta/models.
-	got = BuildGoogleListModelsURL("https://generativelanguage.googleapis.com/v1/chat/completions", "k")
-	want = "https://generativelanguage.googleapis.com/v1beta/models?key=k"
+	got = BuildGoogleListModelsURL("https://generativelanguage.googleapis.com/v1/chat/completions")
+	want = "https://generativelanguage.googleapis.com/v1beta/models"
 	if got != want {
 		t.Errorf("BuildGoogleListModelsURL (suffix) = %q, want %q", got, want)
 	}

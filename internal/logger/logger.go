@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,53 @@ type Logger struct {
 	closed atomic.Bool
 	// droppedCount counts log events that were dropped because the event queue was full.
 	droppedCount atomic.Int64
+
+	// 进程内流量计数（见 TrafficCounters）。在 Record* 入队之前累加，因此不受
+	// 事件队列丢弃与日志清理的影响 —— /metrics 不再为它全表扫描 request_logs。
+	startTime     time.Time
+	reqSuccess    atomic.Int64
+	reqFailed     atomic.Int64
+	reqOther      atomic.Int64
+	tokInput      atomic.Int64
+	tokOutput     atomic.Int64
+	tokCached     atomic.Int64
+	retryTotal    atomic.Int64
+	fallbackTotal atomic.Int64
+}
+
+// TrafficCounters 是进程内单调递增的流量计数，符合 Prometheus counter 语义：
+// 只增不减，进程重启归零（由 StartTime / process_start_time 标识重置）。
+// 旧实现从 request_logs 现场 SUM：日志一清理计数就"倒退"，被 Prometheus
+// 当成 reset 产生 rate() 尖峰；且每次抓取都要全表扫描、阻塞单连接 SQLite。
+//
+// 口径：Success = 客户端响应 2xx；Failed = >=400（含 499 客户端断开）；
+// Other = 其余（1xx/3xx/未知）；RetryTotal = 首次之后的上游尝试次数；
+// FallbackTotal = 走了非首选 RAPI 的请求数。
+type TrafficCounters struct {
+	StartTime       time.Time
+	SuccessRequests int64
+	FailedRequests  int64
+	OtherRequests   int64
+	InputTokens     int64
+	OutputTokens    int64
+	CachedTokens    int64
+	RetryTotal      int64
+	FallbackTotal   int64
+}
+
+// Counters 返回当前流量计数快照。
+func (l *Logger) Counters() TrafficCounters {
+	return TrafficCounters{
+		StartTime:       l.startTime,
+		SuccessRequests: l.reqSuccess.Load(),
+		FailedRequests:  l.reqFailed.Load(),
+		OtherRequests:   l.reqOther.Load(),
+		InputTokens:     l.tokInput.Load(),
+		OutputTokens:    l.tokOutput.Load(),
+		CachedTokens:    l.tokCached.Load(),
+		RetryTotal:      l.retryTotal.Load(),
+		FallbackTotal:   l.fallbackTotal.Load(),
+	}
 }
 
 type LogWorker struct {
@@ -45,6 +93,7 @@ func NewLogger(storage *LogStorage, config LogConfig) *Logger {
 		config:     config,
 		ctx:        ctx,
 		cancel:     cancel,
+		startTime:  time.Now(),
 	}
 	logger.worker = &LogWorker{logger: logger}
 	return logger
@@ -124,7 +173,7 @@ func (l *Logger) RecordRequestReceived(requestID, sessionID, clientIP, method, p
 			"request_method":  method,
 			"request_path":    path,
 			"request_headers": headers,
-			"request_body":    truncateBody(body, l.config.MaxBodySizeKB),
+			"request_body":    l.bodyOrPlaceholder(body),
 		},
 	}
 	l.RecordEvent(event)
@@ -145,6 +194,9 @@ func (l *Logger) RecordRoutingDecision(requestID, lapiAlias string, matchedRAPIs
 }
 
 func (l *Logger) RecordUpstreamSent(requestID, selectedRAPI, upstreamURL string, headers map[string]string, body string, retryCount int, selectedKeyID int64, selectedPlatformID int64) {
+	if retryCount > 0 {
+		l.retryTotal.Add(1)
+	}
 	event := LogEvent{
 		RequestID: requestID,
 		EventType: UPSTREAM_SENT,
@@ -153,7 +205,7 @@ func (l *Logger) RecordUpstreamSent(requestID, selectedRAPI, upstreamURL string,
 			"selected_rapi":        selectedRAPI,
 			"upstream_url":         upstreamURL,
 			"upstream_headers":     headers,
-			"upstream_body":        truncateBody(body, l.config.MaxBodySizeKB),
+			"upstream_body":        l.bodyOrPlaceholder(body),
 			"retry_count":          retryCount,
 			"selected_key_id":      selectedKeyID,
 			"selected_platform_id": selectedPlatformID,
@@ -171,6 +223,15 @@ type UsageDetail struct {
 }
 
 func (l *Logger) RecordUpstreamResponseDetail(requestID string, statusCode int, headers map[string]string, body string, latencyMS, ttftMS, tokensUsed, inputTokens, outputTokens, cachedTokens int) {
+	if inputTokens > 0 {
+		l.tokInput.Add(int64(inputTokens))
+	}
+	if outputTokens > 0 {
+		l.tokOutput.Add(int64(outputTokens))
+	}
+	if cachedTokens > 0 {
+		l.tokCached.Add(int64(cachedTokens))
+	}
 	event := LogEvent{
 		RequestID: requestID,
 		EventType: UPSTREAM_RESPONSE,
@@ -178,7 +239,7 @@ func (l *Logger) RecordUpstreamResponseDetail(requestID string, statusCode int, 
 		Data: map[string]interface{}{
 			"response_status":  statusCode,
 			"response_headers": headers,
-			"response_body":    truncateBody(body, l.config.MaxBodySizeKB),
+			"response_body":    l.bodyOrPlaceholder(body),
 			"latency_ms":       latencyMS,
 			"ttft_ms":          ttftMS,
 			"tokens_used":      tokensUsed,
@@ -198,7 +259,7 @@ func (l *Logger) RecordUpstreamResponse(requestID string, statusCode int, header
 		Data: map[string]interface{}{
 			"response_status":  statusCode,
 			"response_headers": headers,
-			"response_body":    truncateBody(body, l.config.MaxBodySizeKB),
+			"response_body":    l.bodyOrPlaceholder(body),
 			"latency_ms":       latencyMS,
 			"tokens_used":      tokensUsed,
 		},
@@ -207,6 +268,17 @@ func (l *Logger) RecordUpstreamResponse(requestID string, statusCode int, header
 }
 
 func (l *Logger) RecordClientResponse(requestID string, statusCode int, latencyMS int, fallbackUsed bool) {
+	switch {
+	case statusCode >= 200 && statusCode <= 299:
+		l.reqSuccess.Add(1)
+	case statusCode >= 400:
+		l.reqFailed.Add(1)
+	default:
+		l.reqOther.Add(1)
+	}
+	if fallbackUsed {
+		l.fallbackTotal.Add(1)
+	}
 	event := LogEvent{
 		RequestID: requestID,
 		EventType: CLIENT_RESPONSE,
@@ -360,6 +432,7 @@ func (w *LogWorker) persistBatch(batch []LogEvent) {
 	}
 
 	for _, event := range batch {
+		event = compactEventForStorage(event)
 		// G601 在 go1.21 语义下是对的：range 变量整轮共享，取地址会别名。
 		// 这里安全是因为 AppendEvent 同步 json.Marshal + Exec，从不持有指针，
 		// 解引用发生在下一轮覆写 event 之前。
@@ -433,8 +506,32 @@ func (w *LogWorker) updateRequestLog(log *RequestLog, event LogEvent) {
 	}
 }
 
+// cleanupStartDelay：启动后多久做第一次清理。不立即做是为了不和启动期的
+// 迁移/健康重试抢单连接 SQLite；但也绝不能等满一个周期 —— 旧实现首轮要等
+// 24h，而网关常被 update.sh / local-update.sh 重启，清理可能一次都轮不到。
+const cleanupStartDelay = time.Minute
+
 func (l *Logger) startCleanup() {
 	defer l.wg.Done()
+
+	run := func() {
+		if l.Storage == nil {
+			return
+		}
+		if err := l.Storage.CleanupOldRecords(l.config.MaxAgeDays, l.config.MaxRecords); err != nil {
+			DefaultConsole().Warn("logger", "[LOGGER] cleanup old records failed",
+				"error", err.Error())
+		}
+	}
+
+	first := time.NewTimer(cleanupStartDelay)
+	defer first.Stop()
+	select {
+	case <-first.C:
+		run()
+	case <-l.ctx.Done():
+		return
+	}
 
 	ticker := time.NewTicker(time.Duration(l.config.CleanupInterval) * time.Hour)
 	defer ticker.Stop()
@@ -442,16 +539,31 @@ func (l *Logger) startCleanup() {
 	for {
 		select {
 		case <-ticker.C:
-			if l.Storage != nil {
-				if err := l.Storage.CleanupOldRecords(l.config.MaxAgeDays, l.config.MaxRecords); err != nil {
-					DefaultConsole().Warn("logger", "[LOGGER] cleanup old records failed",
-						"error", err.Error())
-				}
-			}
+			run()
 		case <-l.ctx.Done():
 			return
 		}
 	}
+}
+
+// compactEventForStorage 去掉事件里与 request_logs 列完全重复的大字段。
+// REQUEST_RECEIVED 的 request_body 已整份落在 request_logs.request_body，
+// 再在 log_events.data 里存一遍会让每条请求的体积翻倍。只返回副本，不改
+// 调用方的 map（第一轮 updateRequestLog 已用完原始数据）。
+func compactEventForStorage(ev LogEvent) LogEvent {
+	if ev.EventType != REQUEST_RECEIVED || ev.Data == nil {
+		return ev
+	}
+	if _, ok := ev.Data["request_body"]; !ok {
+		return ev
+	}
+	data := make(map[string]interface{}, len(ev.Data))
+	for k, v := range ev.Data {
+		data[k] = v
+	}
+	data["request_body"] = "[见请求详情 request_body]"
+	ev.Data = data
+	return ev
 }
 
 func NewRequestID() string {
@@ -467,6 +579,18 @@ func randomHex(n int) string {
 		bytes[i] = byte(rand.Intn(256)) //nolint:gosec // G404：非安全用途，见上方注释
 	}
 	return hex.EncodeToString(bytes)
+}
+
+// bodyOrPlaceholder 按 LogBodies 开关决定落库内容：开启时截断，关闭时换成
+// 固定占位串（仍写一个非空值，区分"关了"与"上游本来就没返回内容"）。
+func (l *Logger) bodyOrPlaceholder(body string) string {
+	if !l.config.LogBodies {
+		if body == "" {
+			return ""
+		}
+		return "[body logging disabled]"
+	}
+	return truncateBody(body, l.config.MaxBodySizeKB)
 }
 
 func truncateBody(body string, maxKB int) string {
@@ -595,11 +719,21 @@ func saveFailedEvent(entry *RequestLog) {
 	// "request_id":...,"reason":...,"entry":{...}}. The reason field uses a small set
 	// of enumerated values (mkdir_failed / open_failed / marshal_failed / write_failed)
 	// so the safety-net file is grep/parse-friendly rather than a free-form text dump.
-	if err := os.MkdirAll("logs", 0755); err != nil {
+	dir := "logs"
+	// 容器里 cwd 是镜像层 /app，重建即丢；有数据卷时落到数据目录下。
+	if dataDir := strings.TrimSpace(os.Getenv("APIGATEWAY_DATA_DIR")); dataDir != "" {
+		dir = filepath.Join(dataDir, "logs")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		DefaultConsole().Error("logger", "[logger] saveFailedEvent: MkdirAll failed", "reason", "mkdir_failed", "error", err.Error())
 		return
 	}
-	file, err := os.OpenFile("logs/failed_events.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	path := filepath.Join(dir, "failed_events.log")
+	// 兜底文件含完整请求体，只追加不清理会无限增长：超过上限就轮转为 .1（覆盖旧的）。
+	if fi, statErr := os.Stat(path); statErr == nil && fi.Size() > maxFailedEventsLogBytes {
+		_ = os.Rename(path, path+".1")
+	}
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		DefaultConsole().Error("logger", "[logger] saveFailedEvent: open failed_events.log failed", "reason", "open_failed", "error", err.Error())
 		return
@@ -623,3 +757,6 @@ func saveFailedEvent(entry *RequestLog) {
 		DefaultConsole().Error("logger", "[logger] saveFailedEvent: write failed", "reason", "write_failed", "error", err.Error())
 	}
 }
+
+// maxFailedEventsLogBytes 是 failed_events.log 的轮转阈值。
+const maxFailedEventsLogBytes = 20 << 20

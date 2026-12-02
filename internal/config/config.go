@@ -71,6 +71,20 @@ type Config struct {
 	LogLevel    string
 	LogFile     bool
 	LogFilePath string
+	// LogMaxAgeDays / LogMaxRecords 是请求日志（request_logs / log_events /
+	// sessions）的保留上限，默认 30 天 / 100000 条。每条请求最多存约 3×50KB
+	// 的 body，按默认上限估算日志库可达数 GB，磁盘紧张时调小。
+	LogMaxAgeDays int
+	LogMaxRecords int
+	// LogBodies 为 false 时 request_logs/log_events 不落 prompt/响应原文，
+	// 只写占位串。默认 true（排障需要看到实际内容）。
+	LogBodies bool
+
+	// ClientKeys 是代理端口的下游访问密钥（[proxy] client_keys，逗号分隔；
+	// 或环境变量 APIGATEWAY_CLIENT_KEYS）。为空 = 不鉴权（与旧行为一致）。
+	// 非空时 /v1/*、/v1beta/*、/status、/metrics 都要求携带其中之一
+	// （Authorization: Bearer / x-api-key / x-goog-api-key / ?key=），/health 始终开放。
+	ClientKeys []string
 
 	// Sync（代理端读路径，对应 [sync] 段）。配置了 source_url 才启用中心同步；
 	// 否则网关以纯本地模式运行。设计：docs/superpowers/specs/2026-09-03-center-edge-config-sync-design.md
@@ -148,6 +162,10 @@ func LoadFrom(cfgPath string) (*Config, error) {
 			LogLevel:           "info",
 			LogFile:            false,
 			LogFilePath:        "logs/gateway.log",
+			LogMaxAgeDays:      30,
+			LogMaxRecords:      100000,
+			LogBodies:          true,
+			ClientKeys:         parseClientKeys(os.Getenv("APIGATEWAY_CLIENT_KEYS")),
 			Sync:               Sync{PollIntervalSec: 60},
 			Management:         Management{},
 		}, nil
@@ -170,6 +188,9 @@ func LoadFrom(cfgPath string) (*Config, error) {
 		LogLevel:           cfg.Section("log").Key("level").MustString("info"),
 		LogFile:            cfg.Section("log").Key("file").MustBool(false),
 		LogFilePath:        cfg.Section("log").Key("file_path").MustString("logs/gateway.log"),
+		LogMaxAgeDays:      cfg.Section("log").Key("max_age_days").MustInt(30),
+		LogMaxRecords:      cfg.Section("log").Key("max_records").MustInt(100000),
+		LogBodies:          cfg.Section("log").Key("log_bodies").MustBool(true),
 		Sync: Sync{
 			SourceURL:       cfg.Section("sync").Key("source_url").MustString(""),
 			VersionURL:      cfg.Section("sync").Key("version_url").MustString(""),
@@ -186,5 +207,22 @@ func LoadFrom(cfgPath string) (*Config, error) {
 	if c.KeyCursorScope == "" {
 		c.KeyCursorScope = "session"
 	}
+	// 环境变量优先于配置文件：容器部署通常只改 .env。
+	if env := parseClientKeys(os.Getenv("APIGATEWAY_CLIENT_KEYS")); len(env) > 0 {
+		c.ClientKeys = env
+	} else {
+		c.ClientKeys = parseClientKeys(cfg.Section("proxy").Key("client_keys").MustString(""))
+	}
 	return c, nil
+}
+
+// parseClientKeys 解析逗号分隔的下游密钥列表，去空白、去空项。
+func parseClientKeys(raw string) []string {
+	var out []string
+	for _, k := range strings.Split(raw, ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
 }
