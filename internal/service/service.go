@@ -2385,6 +2385,9 @@ func createWebHandler() http.Handler {
 	// 上游对象（平台/Key/模型/接口）切，这条按**调用方**切。
 	mux.HandleFunc("/api/analytics/clients", handleClientUsage)
 
+	// 单个模型/接口的调用统计（详情页下方图表）：时间序列 + 状态分布 + 分流构成。
+	mux.HandleFunc("/api/analytics/entity", handleEntityUsage)
+
 	// 中心配置（Supabase）：URL + API key 加密保存 + 角色自动探测。
 	mux.HandleFunc("/api/sb-config", handleSBConfig)
 	// 进程日志级别：GET 查询，POST/PUT 即时切换并持久化。

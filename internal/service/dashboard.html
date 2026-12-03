@@ -599,6 +599,74 @@
             width: 100%;
             height: 100%;
         }
+        /* 详情页「调用情况」面板：KPI + 4 图 + 分流条 */
+        .usage-kpis {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+            gap: 10px;
+            margin-bottom: 14px;
+        }
+        .usage-kpi {
+            border: 1px solid rgba(255,255,255,0.06);
+            background: rgba(0,0,0,0.18);
+            border-radius: 10px;
+            padding: 9px 12px;
+            min-width: 0;
+        }
+        .usage-kpi__label { font-size: 0.7rem; color: var(--text-muted); letter-spacing: 0.3px; white-space: nowrap; }
+        .usage-kpi__value {
+            font-family: var(--font-mono); font-size: 1.1rem; font-weight: 600;
+            margin-top: 3px; line-height: 1.25;
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .usage-kpi__sub {
+            font-size: 0.66rem; color: var(--text-muted); margin-top: 2px;
+            line-height: 1.35; word-break: break-word;
+        }
+        .usage-charts {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 14px;
+            margin-bottom: 14px;
+        }
+        @media (max-width: 1100px) {
+            .usage-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+            .usage-charts { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 760px) {
+            .usage-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        .usage-chart {
+            border: 1px solid rgba(255,255,255,0.05);
+            border-radius: 10px;
+            padding: 10px 12px 6px;
+            background: rgba(0,0,0,0.14);
+            min-width: 0;
+        }
+        .usage-chart__title {
+            font-size: 0.76rem; color: var(--text-secondary); font-weight: 600;
+            margin-bottom: 6px;
+        }
+        .usage-chart__box { position: relative; height: 186px; }
+        .usage-bar-row { display: flex; align-items: center; gap: 10px; font-size: 0.8rem; padding: 3px 0; }
+        .usage-bar-name {
+            width: 240px; flex-shrink: 0;
+            font-family: var(--font-mono); font-size: 0.76rem; color: var(--text-secondary);
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .usage-bar-track {
+            flex: 1; height: 6px; border-radius: 3px;
+            background: rgba(255,255,255,0.06); overflow: hidden;
+        }
+        .usage-bar-fill { height: 100%; border-radius: 3px; }
+        .usage-bar-val {
+            width: 128px; flex-shrink: 0; text-align: right;
+            font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-secondary);
+        }
+        @media (max-width: 900px) {
+            .usage-bar-name { width: 130px; }
+            .usage-bar-val { width: 100px; }
+        }
         .status-overview-card {
             display: flex;
             flex-direction: column;
@@ -2545,6 +2613,9 @@
                             </div>
                         </div>
                     </div>
+
+                    <!-- 调用情况：按日志里的 "alias [平台名]" 精确匹配 -->
+                    <usage-panel kind="model" :name="rapiLogKey(rapiDetail)"></usage-panel>
                 </template>
 
                 <template v-else>
@@ -2716,6 +2787,9 @@
                             </div>
                         </div>
                     </div>
+
+                    <!-- 调用情况：按 lapi_alias 精确匹配 -->
+                    <usage-panel kind="interface" :name="lapiDetail.alias || ''"></usage-panel>
                 </template>
 
                 <template v-else>
@@ -3942,9 +4016,340 @@
 
     <!-- MAIN DASHBOARD SCRIPT -->
     <script>
-        const { createApp, ref, reactive, onMounted, computed, watch, nextTick } = Vue;
+        const { createApp, ref, reactive, onMounted, onBeforeUnmount, computed, watch, nextTick } = Vue;
 
-        createApp({
+        // 详情页「调用情况」面板：模型/接口共用。
+        //
+        // 数据来自 /api/analytics/entity（SQL 侧聚合 request_logs）。不在这里
+        // 翻日志页聚合：热门模型一天几千条，前端拉原始行（含 body）既慢又占内存。
+        //
+        // props.name 是**日志里的实体键**：模型 = "alias [平台名]"（网关
+        // RecordUpstreamSent 的写法），接口 = lapi_alias。用名称而非 id 是
+        // request_logs 的既成事实；改名后历史对不上，面板会显式提示匹配键。
+        const UsagePanel = {
+            props: {
+                kind: { type: String, required: true },
+                name: { type: String, default: '' },
+            },
+            template: `
+                <div class="glass-card usage-panel" style="padding:18px;margin-top:16px;">
+                    <div class="card-header-row" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+                        <span class="card-title">调用情况</span>
+                        <span class="u-muted-md" style="margin-left:10px;">{{ subtitle }}</span>
+                        <span class="u-flex1"></span>
+                        <span v-for="p in periods" :key="p.key" class="chip"
+                              :class="{ active: period === p.key }" @click="setPeriod(p.key)">{{ p.label }}</span>
+                        <button class="btn btn-secondary btn-sm" style="margin-left:4px;"
+                                @click="load" :disabled="loading">{{ loading ? '加载中…' : '刷新' }}</button>
+                    </div>
+
+                    <div v-if="error" style="color:var(--color-danger);font-size:0.84rem;padding:8px 0;">{{ error }}</div>
+                    <div v-else-if="loading && !data" class="u-muted" style="font-size:0.84rem;padding:24px 0;text-align:center;">加载中…</div>
+                    <div v-else-if="!data || !data.summary || data.summary.requests === 0" class="u-muted"
+                         style="font-size:0.84rem;padding:24px 0;text-align:center;">
+                        暂无调用记录
+                        <div v-if="name" style="font-size:0.72rem;margin-top:6px;color:var(--text-muted);">
+                            日志匹配键：<span style="font-family:var(--font-mono);">{{ name }}</span>
+                            <span v-if="kind === 'model'">（改名或换平台后，历史调用不会计入）</span>
+                        </div>
+                    </div>
+                    <template v-else>
+                        <div class="usage-kpis">
+                            <div class="usage-kpi" v-for="k in kpis" :key="k.label">
+                                <div class="usage-kpi__label">{{ k.label }}</div>
+                                <div class="usage-kpi__value" :style="{ color: k.color || 'var(--text-primary)' }" :title="k.value">{{ k.value }}</div>
+                                <div class="usage-kpi__sub" :title="k.sub">{{ k.sub }}</div>
+                            </div>
+                        </div>
+
+                        <div class="usage-charts">
+                            <div class="usage-chart">
+                                <div class="usage-chart__title">请求与错误（{{ bucketLabel }}）</div>
+                                <div class="usage-chart__box"><canvas ref="reqCanvas"></canvas></div>
+                            </div>
+                            <div class="usage-chart">
+                                <div class="usage-chart__title">Token 消耗（输入 / 输出 / 缓存）</div>
+                                <div class="usage-chart__box"><canvas ref="tokCanvas"></canvas></div>
+                            </div>
+                            <div class="usage-chart">
+                                <div class="usage-chart__title">延迟（首 Token / 平均总延迟）</div>
+                                <div class="usage-chart__box"><canvas ref="latCanvas"></canvas></div>
+                            </div>
+                            <div class="usage-chart">
+                                <div class="usage-chart__title">状态码分布</div>
+                                <div class="usage-chart__box"><canvas ref="statusCanvas"></canvas></div>
+                            </div>
+                        </div>
+
+                        <div v-if="data.breakdown && data.breakdown.length"
+                             style="border-top:1px solid rgba(255,255,255,0.05);padding-top:10px;">
+                            <div style="font-size:0.78rem;color:var(--text-secondary);font-weight:600;margin-bottom:6px;">{{ breakdownTitle }}</div>
+                            <div class="usage-bar-row" v-for="(b, i) in data.breakdown" :key="i">
+                                <span class="usage-bar-name" :title="b.name || '（未路由）'">{{ b.name || '（未路由 / 失败）' }}</span>
+                                <div class="usage-bar-track">
+                                    <div class="usage-bar-fill" :style="{ width: barWidth(b), background: barColor(i) }"></div>
+                                </div>
+                                <span class="usage-bar-val" :title="'错误 ' + b.errors + ' 次 · Token ' + b.tokens">{{ b.requests }} 次 · {{ (b.share || 0).toFixed(1) }}%</span>
+                            </div>
+                        </div>
+                    </template>
+                </div>
+            `,
+            setup(props) {
+                const periods = [
+                    { key: 'today', label: '今日' },
+                    { key: '7d', label: '近 7 天' },
+                    { key: '30d', label: '近 30 天' },
+                ];
+                const period = ref('7d');
+                const loading = ref(false);
+                const error = ref('');
+                const data = ref(null);
+
+                const reqCanvas = ref(null);
+                const tokCanvas = ref(null);
+                const latCanvas = ref(null);
+                const statusCanvas = ref(null);
+                let reqChart = null, tokChart = null, latChart = null, statusChart = null;
+
+                const fmtNum = (n) => {
+                    if (!n) return '0';
+                    if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
+                    if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+                    return String(n);
+                };
+                const fmtDur = (ms) => {
+                    if (!ms) return '—';
+                    if (ms >= 1000) return (ms / 1000).toFixed(2) + ' s';
+                    return ms + ' ms';
+                };
+                const fmtAxis = (v) => {
+                    if (v >= 1000000) return (v / 1000000).toFixed(1) + 'M';
+                    if (v >= 1000) return (v / 1000).toFixed(0) + 'K';
+                    return String(v);
+                };
+                const fmtRel = (ts) => {
+                    if (!ts) return '—';
+                    const t = new Date(ts).getTime();
+                    if (isNaN(t)) return '—';
+                    const diff = Math.max(0, Date.now() - t);
+                    if (diff < 60000) return '刚刚';
+                    if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前';
+                    if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前';
+                    return Math.floor(diff / 86400000) + ' 天前';
+                };
+                const fmtClock = (ts) => {
+                    if (!ts) return '—';
+                    const d = new Date(ts);
+                    return isNaN(d.getTime()) ? '—' : d.toLocaleString();
+                };
+
+                const subtitle = computed(() => {
+                    const p = periods.find(x => x.key === period.value);
+                    const b = data.value && data.value.bucket === 'hour' ? '按小时' : '按天';
+                    return (p ? p.label : '') + ' · ' + b;
+                });
+                const bucketLabel = computed(() => (data.value && data.value.bucket === 'hour' ? '按小时' : '按天'));
+                const breakdownTitle = computed(() => (props.kind === 'model' ? '调用方接口分布' : '模型分流（实际落点）'));
+
+                const kpis = computed(() => {
+                    const s = (data.value && data.value.summary) || {};
+                    const requests = s.requests || 0;
+                    const rate = requests ? ((s.success || 0) / requests * 100) : 0;
+                    return [
+                        {
+                            label: '请求总数', value: fmtNum(requests),
+                            sub: '成功 ' + fmtNum(s.success || 0) + ' / 失败 ' + fmtNum(s.errors || 0),
+                        },
+                        {
+                            label: '成功率', value: rate.toFixed(1) + '%',
+                            color: rate >= 99 ? 'var(--color-success)' : (rate >= 90 ? 'var(--color-warning)' : 'var(--color-danger)'),
+                            sub: '错误率 ' + (s.error_rate || 0).toFixed(1) + '%',
+                        },
+                        {
+                            label: 'Token 总量', value: fmtNum(s.tokens || 0),
+                            sub: '入 ' + fmtNum(s.input_tokens || 0) + ' · 出 ' + fmtNum(s.output_tokens || 0) + ' · 缓 ' + fmtNum(s.cached_tokens || 0),
+                        },
+                        {
+                            label: '平均延迟', value: fmtDur(s.avg_latency_ms || 0),
+                            sub: '首 Token ' + fmtDur(s.avg_ttft_ms || 0),
+                        },
+                        {
+                            label: '重试 / 降级', value: (s.retry_total || 0) + ' / ' + (s.fallback_total || 0),
+                            sub: '重试 / 切备用模型',
+                        },
+                        {
+                            label: '最近调用', value: fmtRel(s.last_used),
+                            sub: s.last_used ? fmtClock(s.last_used) : '—',
+                        },
+                    ];
+                });
+
+                const barWidth = (b) => Math.max(2, Math.min(100, b.share || 0)) + '%';
+                const barColor = (i) => {
+                    const palette = [
+                        'linear-gradient(90deg, rgba(56,189,248,0.9), rgba(56,189,248,0.55))',
+                        'linear-gradient(90deg, rgba(168,85,247,0.9), rgba(168,85,247,0.55))',
+                        'linear-gradient(90deg, rgba(16,185,129,0.9), rgba(16,185,129,0.55))',
+                        'linear-gradient(90deg, rgba(245,158,11,0.9), rgba(245,158,11,0.55))',
+                        'linear-gradient(90deg, rgba(244,63,94,0.9), rgba(244,63,94,0.55))',
+                    ];
+                    return palette[i % palette.length];
+                };
+
+                const destroyCharts = () => {
+                    [reqChart, tokChart, latChart, statusChart].forEach(c => { if (c) c.destroy(); });
+                    reqChart = tokChart = latChart = statusChart = null;
+                };
+
+                const axisTicks = () => ({ color: '#94a3b8', font: { size: 9 }, maxRotation: 0, autoSkip: true, maxTicksLimit: 8 });
+                const barOptions = () => ({
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    animation: false,
+                    font: { family: 'Inter, system-ui, sans-serif', size: 10 },
+                    plugins: {
+                        legend: { labels: { color: '#94a3b8', boxWidth: 10, boxHeight: 10, font: { size: 10 } } },
+                    },
+                    scales: {
+                        x: { stacked: true, grid: { display: false }, ticks: axisTicks() },
+                        y: { stacked: true, beginAtZero: true, grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#94a3b8', font: { size: 9 }, precision: 0 } },
+                    },
+                });
+
+                const renderCharts = () => {
+                    destroyCharts();
+                    const d = data.value;
+                    if (!d || !d.series || !d.series.length || typeof Chart === 'undefined') return;
+                    const labels = d.series.map(p => p.label);
+
+                    if (reqCanvas.value) {
+                        reqChart = new Chart(reqCanvas.value.getContext('2d'), {
+                            type: 'bar',
+                            data: {
+                                labels: labels,
+                                datasets: [
+                                    { label: '成功', data: d.series.map(p => p.success), backgroundColor: 'rgba(16,185,129,0.75)', borderRadius: 2 },
+                                    { label: '失败', data: d.series.map(p => p.errors), backgroundColor: 'rgba(244,63,94,0.8)', borderRadius: 2 },
+                                ],
+                            },
+                            options: barOptions(),
+                        });
+                    }
+
+                    if (tokCanvas.value) {
+                        const tokOpts = barOptions();
+                        tokOpts.scales.y.ticks.callback = (v) => fmtAxis(v);
+                        tokChart = new Chart(tokCanvas.value.getContext('2d'), {
+                            type: 'bar',
+                            data: {
+                                labels: labels,
+                                datasets: [
+                                    { label: '输入', data: d.series.map(p => p.input_tokens), backgroundColor: 'rgba(56,189,248,0.75)', borderRadius: 2 },
+                                    { label: '输出', data: d.series.map(p => p.output_tokens), backgroundColor: 'rgba(168,85,247,0.75)', borderRadius: 2 },
+                                    { label: '缓存命中', data: d.series.map(p => p.cached_tokens), backgroundColor: 'rgba(245,158,11,0.75)', borderRadius: 2 },
+                                ],
+                            },
+                            options: tokOpts,
+                        });
+                    }
+
+                    if (latCanvas.value) {
+                        const latOpts = barOptions();
+                        latOpts.scales.x.stacked = false;
+                        latOpts.scales.y.stacked = false;
+                        latOpts.scales.y.ticks.callback = (v) => (v >= 1000 ? (v / 1000).toFixed(0) + 's' : v + 'ms');
+                        latChart = new Chart(latCanvas.value.getContext('2d'), {
+                            type: 'line',
+                            data: {
+                                labels: labels,
+                                datasets: [
+                                    {
+                                        label: '首 Token', data: d.series.map(p => p.avg_ttft_ms || null),
+                                        borderColor: 'rgba(56,189,248,1)', backgroundColor: 'rgba(56,189,248,0.12)',
+                                        fill: true, tension: 0.3, pointRadius: 2, borderWidth: 2, spanGaps: false,
+                                    },
+                                    {
+                                        label: '平均总延迟', data: d.series.map(p => p.avg_latency_ms || null),
+                                        borderColor: 'rgba(245,158,11,1)', backgroundColor: 'rgba(245,158,11,0.08)',
+                                        fill: false, tension: 0.3, pointRadius: 2, borderWidth: 2, spanGaps: false,
+                                    },
+                                ],
+                            },
+                            options: latOpts,
+                        });
+                    }
+
+                    if (statusCanvas.value && d.status && d.status.length) {
+                        const statusLabel = (s) => (s === 0 ? '无响应' : String(s));
+                        const statusColor = (s) => (s >= 500 ? 'rgba(244,63,94,0.85)' : (s >= 400 ? 'rgba(245,158,11,0.85)' : (s >= 200 ? 'rgba(16,185,129,0.85)' : 'rgba(100,116,139,0.85)')));
+                        statusChart = new Chart(statusCanvas.value.getContext('2d'), {
+                            type: 'doughnut',
+                            data: {
+                                labels: d.status.map(x => statusLabel(x.status)),
+                                datasets: [{
+                                    data: d.status.map(x => x.count),
+                                    backgroundColor: d.status.map(x => statusColor(x.status)),
+                                    borderColor: 'rgba(13,17,39,0.9)',
+                                    borderWidth: 2,
+                                }],
+                            },
+                            options: {
+                                responsive: true,
+                                maintainAspectRatio: false,
+                                animation: false,
+                                cutout: '60%',
+                                plugins: {
+                                    legend: { position: 'right', labels: { color: '#94a3b8', boxWidth: 10, boxHeight: 10, font: { size: 10 } } },
+                                },
+                            },
+                        });
+                    }
+                };
+
+                const load = async () => {
+                    if (!props.name) { data.value = null; return; }
+                    loading.value = true;
+                    error.value = '';
+                    try {
+                        const url = '/api/analytics/entity?kind=' + encodeURIComponent(props.kind)
+                            + '&name=' + encodeURIComponent(props.name)
+                            + '&period=' + encodeURIComponent(period.value);
+                        const r = await fetch(url);
+                        if (!r.ok) {
+                            const body = await r.json().catch(() => ({}));
+                            throw new Error(body.error || ('HTTP ' + r.status));
+                        }
+                        data.value = await r.json();
+                        await nextTick();
+                        renderCharts();
+                    } catch (e) {
+                        error.value = '调用统计加载失败：' + (e && e.message ? e.message : e);
+                        destroyCharts();
+                    } finally {
+                        loading.value = false;
+                    }
+                };
+
+                const setPeriod = (key) => {
+                    if (period.value === key) return;
+                    period.value = key;
+                    load();
+                };
+
+                onMounted(load);
+                watch(() => props.name, load);
+                onBeforeUnmount(destroyCharts);
+
+                return {
+                    periods, period, loading, error, data, subtitle, bucketLabel, breakdownTitle,
+                    kpis, barWidth, barColor, load, setPeriod,
+                    reqCanvas, tokCanvas, latCanvas, statusCanvas,
+                };
+            },
+        };
+
+        const app = createApp({
             setup() {
                 // TABS
                 const activeTab = ref('dashboard');
@@ -4314,6 +4719,21 @@
                 const rapiDisplayName = (r) => {
                     if (!r) return '';
                     return computeModelName(r.vendor, r.series, r.version, r.suffix, r.notes, r.model || r.alias) || '未命名模型';
+                };
+
+                // 日志里的模型键：网关 RecordUpstreamSent 写的是 "alias [平台名]"
+                // （见 internal/gateway/gateway.go）。详情页的调用统计必须按这个
+                // 原样匹配 —— 用展示名（vendor/series/version/suffix 拼出来的）
+                // 会和日志对不上。
+                const rapiLogKey = (r) => {
+                    if (!r) return '';
+                    const alias = r.alias || rapiDisplayName(r);
+                    let pname = r.platform_name || '';
+                    if (!pname) {
+                        const p = platforms.value.find(x => Number(x.id) === Number(r.platform_id));
+                        pname = p ? p.name : '';
+                    }
+                    return pname ? alias + ' [' + pname + ']' : alias;
                 };
 
                 // ---- 汇总页自动排序：故障(0) → 警告(1) → 禁用(2) → 正常(3) ----
@@ -5298,37 +5718,51 @@
                     return latest;
                 };
                 const menuToTab = { platforms: 'platforms', keys: 'keys', models: 'rapis', interfaces: 'lapis' };
-                // 点击条目：只标记该条已读，跳转到对应页签并把该实体预填进页面搜索框，
-                // 直接定位到具体配置行（而非只到功能页）。
+                // 点击条目：标记该条已读，跳到对应页签，用 highlightEntity 把标记落在
+                // 对象自己那一行上（滚动到可见区并描边高亮）——与全局搜索选中结果
+                // (chooseSearchResult) 用的是同一套定位机制。此前 platforms/models/
+                // interfaces 三类只是把搜索框预填成该名字，列表里一堆行仍要用户自己
+                // 找；keys 则是跳一个详情弹窗，弹窗挡住列表，根本看不到"是哪一条"。
+                // 四类统一成"留在列表 + 高亮那一行"。跳转前都重新拉一次列表（未读事件
+                // 是调度器的实时状态，本地列表可能是上次刷新时的旧快照），且清掉可能
+                // 把目标行过滤掉的搜索框/平台筛选，否则该行根本不在 DOM 里，
+                // highlightEntity 会找不到元素。
+                // load 用箭头包一层：这几个加载函数是后面才声明的 const，
+                // 直接写 `load: loadKeys` 会在 setup 执行到这里时撞上 TDZ
+                // （Cannot access 'loadKeys' before initialization），整个面板白屏。
+                const unreadOpenTarget = {
+                    keys: {
+                        load: () => loadKeys(), list: () => keysList.value, missing: '该 Key 已不存在或已被删除',
+                        clearFilters: () => { keysSearchQuery.value = ''; keyPlatformFilter.value = ''; },
+                    },
+                    platforms: {
+                        load: () => loadPlatforms(), list: () => platforms.value, missing: '该平台已不存在或已被删除',
+                        clearFilters: () => { platformSearchQuery.value = ''; },
+                    },
+                    models: {
+                        load: () => loadRapis(), list: () => rapis.value, missing: '该模型已不存在或已被删除',
+                        clearFilters: () => { rapiSearchQuery.value = ''; rapiPlatformFilter.value = ''; },
+                    },
+                    interfaces: {
+                        load: () => loadLapis(), list: () => lapis.value, missing: '该接口已不存在或已被删除',
+                        clearFilters: () => { lapiSearchQuery.value = ''; },
+                    },
+                };
                 const openUnreadItem = async (it) => {
                     unreadPanelOpen.value = false;
                     await markItemRead(it.id);
-                    setTab(menuToTab[it.menu] || it.menu);
+                    const target = unreadOpenTarget[it.menu];
+                    if (!target) return;
+                    await target.load();
                     const id = Number(it.entity_id) || 0;
-                    if (it.menu === 'keys') {
-                        // Reload before opening: the unread event is live scheduler
-                        // state, and keysList may be empty/stale after a refresh.
-                        await loadKeys();
-                        const k = keysList.value.find(x => Number(x.id) === id);
-                        if (k) {
-                            keysSearchQuery.value = '';
-                            keyPlatformFilter.value = '';
-                            openDetail('key', k.id);
-                        } else {
-                            showToast('提示', '该 Key 已不存在或已被删除', 'warning');
-                        }
+                    const found = target.list().find(x => Number(x.id) === id);
+                    if (!found) {
+                        showToast('提示', target.missing, 'warning');
                         return;
                     }
-                    if (it.menu === 'platforms') {
-                        const p = platforms.value.find(x => x.id === id);
-                        platformSearchQuery.value = p ? p.name : '';
-                    } else if (it.menu === 'models') {
-                        const ra = rapis.value.find(x => x.id === id);
-                        rapiSearchQuery.value = ra ? ra.alias : '';
-                    } else if (it.menu === 'interfaces') {
-                        const la = lapis.value.find(x => x.id === id);
-                        lapiSearchQuery.value = la ? la.alias : '';
-                    }
+                    target.clearFilters();
+                    setTab(menuToTab[it.menu]);
+                    highlightEntity(it.menu, String(found.id));
                 };
 
                 // ---- Global fuzzy search across platforms/keys/models/interfaces ----
@@ -5939,7 +6373,9 @@
                 // 把 key 并入已存在模型的 Key 池（key_ids 白名单）。
                 // 空 key_ids = 全平台 Key，天然在池中，无需请求。
                 // 返回 'joined' | 'already' | 'error:原因'；成功后同步本地缓存，
-                // 避免同批次内重复 PUT。
+                // 避免同批次内重复 PUT。调用方（importSelectedModels）可能并发调用
+                // 本函数处理一批不同的模型：每次调用操作的是 rapis.value 里不同的那
+                // 一项（按 rapiId 取），互不覆盖，并发是安全的。
                 const bindKeyToModelPool = async (rapiId, keyId) => {
                     const rapi = rapis.value.find(x => String(x.id) === String(rapiId));
                     if (!rapi) return 'error:未找到模型';
@@ -5970,6 +6406,22 @@
                     const ids = String(info.key_ids || '').split(',').map(s => s.trim()).filter(Boolean);
                     if (ids.length === 0 || ids.includes(String(importWizard.keyId))) return 'in';
                     return 'join';
+                };
+
+                // 并发执行一组异步任务，但限制同时在途的请求数——避免 items 很大时
+                // 一次性炸出几十上百个并发连接，同时不再像串行 for 循环那样把 N 次
+                // 网络往返的延迟逐个叠加起来。任务按下标顺序领取，哪个先完成哪个
+                // worker 就去领下一个；单个任务失败与否由 fn 自己处理，不影响其它任务。
+                const runWithConcurrency = async (items, limit, fn) => {
+                    let next = 0;
+                    const worker = async () => {
+                        for (;;) {
+                            const i = next++;
+                            if (i >= items.length) return;
+                            await fn(items[i], i);
+                        }
+                    };
+                    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
                 };
 
                 const importSelectedModels = async () => {
@@ -6019,20 +6471,28 @@
                         const kid = String(importWizard.keyId);
                         const kObj = (keysList.value || []).find(x => String(x.id) === kid);
                         if (kObj && String(kObj.platform_id) === String(importWizard.platform.id)) {
-                            for (const m of importWizard.selected) {
-                                const info = importWizard.existing[m.toLowerCase()];
-                                if (!info) continue; // 新模型走上面的 batch 创建
+                            // 并发而非逐个 await：发现模型时常常有几十上百个已存在模型要
+                            // 并入 Key 池，之前串行 for 循环把每个都是一次完整网络往返的
+                            // 延迟逐个叠加，点一次保存能等上十几秒甚至更久——这正是用户
+                            // 反馈"选择所需模型并点击保存需要很长时间"的根因。不同模型是
+                            // 不同的数据行，互不覆盖，并发没有写冲突风险（见 bindKeyToModelPool
+                            // 的实现注释）。
+                            const bindables = importWizard.selected
+                                .map(m => ({ m, info: importWizard.existing[m.toLowerCase()] }))
+                                .filter(x => x.info); // 新模型走上面的 batch 创建，跳过
+                            await runWithConcurrency(bindables, 6, async ({ m, info }) => {
                                 const st = await bindKeyToModelPool(info.id, kid);
                                 if (st === 'joined') bound++;
                                 else if (st.startsWith('error')) errors.push(`模型 ${m} 加入 Key 池失败：${st.slice(6)}`);
-                            }
+                            });
                         }
                     }
 
                     // 3. Delete existing auto_discover models no longer in remote. Use sync=true to
                     //    bypass the enabled/available guard — these models are no longer supported
                     //    upstream and should be pruned regardless of current state.
-                    for (const id of toRemove) {
+                    // 同样改并发：待移除清单也可能有几十个，串行逐个 DELETE 同样慢。
+                    await runWithConcurrency(toRemove, 6, async (id) => {
                         try {
                             const r = await fetch('/api/rapis?id=' + id + '&sync=true', { method: 'DELETE' });
                             if (r.ok) {
@@ -6043,7 +6503,7 @@
                         } catch (e) {
                             errors.push(`移除模型 #${id} 时网络请求失败`);
                         }
-                    }
+                    });
 
                     const parts = [];
                     if (toAdd.length > 0) parts.push(`新增 ${created} 个`);
@@ -7192,7 +7652,7 @@
                     // Detail view (详情页)
                     detail, openDetail, closeDetail,
                     platformDetail, keyDetail, rapiDetail, lapiDetail,
-                    computeModelName, rapiDisplayName, lapisForRapi,
+                    computeModelName, rapiDisplayName, rapiLogKey, lapisForRapi,
                     rapiPlatformFilter, openPlatformModelsTab,
 
                     // Fixed top bar: unread / search / keys / add chain / update
@@ -7278,7 +7738,9 @@
                     removeToast
                 };
             }
-        }).mount('#app');
+        });
+        app.component('usage-panel', UsagePanel);
+        app.mount('#app');
     </script>
 </body>
 </html>

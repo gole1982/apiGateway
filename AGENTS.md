@@ -166,4 +166,9 @@ CGO_ENABLED=0 go build -o /tmp/gateway ./cmd/gateway
 - **面板前端依赖 vendored**：`internal/service/assets/`（Vue 3.5.46、Chart.js 4.6.2）`go:embed` 进二进制，
   `/assets/*` 提供。升级时替换文件并改 `dashboard.html` 头部注释；不要改回 CDN。
 - **中心推送前备份 `settings.center_backup_latest` 已用本地主密钥加密**（`crypto.Decrypt` 后为 JSON）。
+- **详情页调用统计（`/api/analytics/entity`）按日志里的名称匹配，不是 id**：模型键是
+  `selected_rapi`（网关写的 `"alias [平台名]"`），接口键是 `lapi_alias`。改名/换平台名
+  后历史调用立刻对不上，面板显示"暂无调用记录"并回显匹配键——这是刻意的，别改成模糊匹配
+  （同 alias 跨平台会串数据）。分桶用 `strftime(..., 'localtime')`，SQLite 默认是 UTC
+  （`GetHourlyDistribution` 的历史口径就是 UTC，别照抄）。
 
