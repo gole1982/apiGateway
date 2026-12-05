@@ -1080,51 +1080,12 @@ func createWebHandler() http.Handler {
 			http.Error(w, `{"error":"invalid json"}`, 400)
 			return
 		}
-		rapi, err := store.A().GetRAPIByID(req.RAPIID)
-		if err != nil || rapi == nil {
-			writeJSONError(w, 404, fmt.Errorf("模型不存在"))
+		target, status, err := resolveRAPITestTarget(req.RAPIID, req.KeyID)
+		if err != nil {
+			writeJSONError(w, status, err)
 			return
 		}
-		platform, err := store.A().GetPlatformByID(rapi.PlatformID)
-		if err != nil || platform == nil {
-			writeJSONError(w, 404, fmt.Errorf("平台不存在"))
-			return
-		}
-		// Resolve the chosen key token (key_id=0 falls back to the platform token).
-		var token string
-		if req.KeyID > 0 {
-			keys, err := store.A().GetPlatformKeys(platform.ID)
-			if err != nil {
-				writeJSONError(w, 500, err)
-				return
-			}
-			var found bool
-			for i := range keys {
-				if keys[i].ID == req.KeyID {
-					token = keys[i].Token
-					found = true
-					break
-				}
-			}
-			if !found {
-				writeJSONError(w, 404, fmt.Errorf("key not found"))
-				return
-			}
-		} else {
-			token = platform.Token
-		}
-		if token == "" {
-			writeJSONError(w, 400, fmt.Errorf("所选 Key 的 token 为空"))
-			return
-		}
-
-		// Build the upstream URL from the platform base + the RAPI's model.
-		var upstreamURL string
-		if apiformat.IsGoogleNativeBaseURL(platform.BaseURL) {
-			upstreamURL = apiformat.BuildURLs(platform.BaseURL, rapi.Model, apiformat.FormatGemini)[0]
-		} else {
-			upstreamURL = apiformat.BuildURLs(platform.BaseURL, rapi.Model, apiformat.FormatOpenAI)[0]
-		}
+		rapi, platform := target.rapi, target.platform
 
 		// Default minimal test body when none is provided.
 		body := req.Body
@@ -1133,31 +1094,12 @@ func createWebHandler() http.Handler {
 		}
 
 		client := &http.Client{Timeout: 60 * time.Second}
-		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstreamURL, strings.NewReader(body))
+		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target.upstreamURL, strings.NewReader(body))
 		if err != nil {
 			writeJSONError(w, 500, err)
 			return
 		}
-		if apiformat.IsGoogleNativeBaseURL(platform.BaseURL) {
-			httpReq.Header.Set(apiformat.GoogleAPIKeyHeader, token)
-		} else {
-			httpReq.Header.Set("Authorization", "Bearer "+token)
-		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		// Merge per-RAPI custom headers (JSON array of {key,value}).
-		if rapi.CustomHeaders != "" {
-			var hs []struct {
-				Key   string `json:"key"`
-				Value string `json:"value"`
-			}
-			if json.Unmarshal([]byte(rapi.CustomHeaders), &hs) == nil {
-				for _, h := range hs {
-					if h.Key != "" {
-						httpReq.Header.Set(h.Key, h.Value)
-					}
-				}
-			}
-		}
+		applyRAPITestAuth(httpReq, target)
 
 		start := time.Now()
 		resp, err := client.Do(httpReq)
@@ -1174,7 +1116,7 @@ func createWebHandler() http.Handler {
 
 		logger.DefaultConsole().Info("service", "[RAPI-TEST] direct key-model test",
 			"rapi_id", rapi.ID, "key_id", req.KeyID, "model", rapi.Model,
-			"url", upstreamURL, "status", resp.StatusCode, "latency_ms", latency)
+			"url", target.upstreamURL, "status", resp.StatusCode, "latency_ms", latency)
 
 		// One-click recovery: on a 2xx response, clear the key's failure marker so
 		// the scheduler stops skipping it and it re-enters the pool immediately.
@@ -1195,6 +1137,242 @@ func createWebHandler() http.Handler {
 			"cleared":    cleared,
 		})
 		w.Write(data)
+	})
+
+	// Streaming twin of /api/rapis/test. The buffered endpoint above only returns
+	// after the last byte, so sending `stream:true` through it gains nothing — the
+	// panel gets assembled text at the end, exactly like a non-streaming call.
+	// This one relays upstream bytes as they arrive so the playground can render
+	// tokens live.
+	//
+	// Wire format is our own SSE envelope (open / meta / chunk / done / error)
+	// instead of raw upstream frames: the panel needs status, latency and the
+	// clear-on-success outcome without a second round trip, and framing payloads
+	// as JSON keeps multi-byte UTF-8 and stray newlines from corrupting the stream.
+	mux.HandleFunc("/api/rapis/test/stream", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, 405)
+			return
+		}
+		var req struct {
+			RAPIID         int64  `json:"rapi_id"`
+			KeyID          int64  `json:"key_id"`
+			Body           string `json:"body"`
+			ClearOnSuccess bool   `json:"clear_on_success"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, 400, fmt.Errorf("invalid json"))
+			return
+		}
+		target, status, err := resolveRAPITestTarget(req.RAPIID, req.KeyID)
+		if err != nil {
+			writeJSONError(w, status, err)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSONError(w, 500, fmt.Errorf("当前连接不支持流式输出"))
+			return
+		}
+
+		body := req.Body
+		if strings.TrimSpace(body) == "" {
+			body = fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"stream":true}`, target.rapi.Model)
+		}
+		// A streaming relay must not inherit the buffered call's 60s ceiling: long
+		// generations legitimately exceed it. r.Context() still tears the upstream
+		// read down the moment the browser disconnects.
+		client := &http.Client{Timeout: 10 * time.Minute}
+		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target.upstreamURL, strings.NewReader(body))
+		if err != nil {
+			writeJSONError(w, 500, err)
+			return
+		}
+		applyRAPITestAuth(httpReq, target)
+
+		// Every check above can still answer with plain JSON. From here the response
+		// is committed to SSE, so failures travel as events instead of status codes.
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		sse := &sseStream{w: w, f: flusher}
+		sse.event("open", map[string]any{"upstream": target.upstreamURL})
+
+		start := time.Now()
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			sse.event("error", map[string]any{"error": "上游请求失败: " + err.Error()})
+			return
+		}
+		defer resp.Body.Close()
+		sse.event("meta", map[string]any{"status": resp.StatusCode})
+
+		buf := make([]byte, 4096)
+		var pend []byte
+		var total int
+		for {
+			n, readErr := resp.Body.Read(buf)
+			if n > 0 {
+				pend = append(pend, buf[:n]...)
+				head, tail := utf8SafeSplit(pend)
+				if len(head) > 0 {
+					total += len(head)
+					sse.event("chunk", map[string]any{"c": string(head)})
+				}
+				pend = append(pend[:0], tail...)
+			}
+			if readErr != nil {
+				if readErr != io.EOF {
+					sse.event("error", map[string]any{"error": "读取上游响应失败: " + readErr.Error()})
+					return
+				}
+				break
+			}
+		}
+		if len(pend) > 0 {
+			total += len(pend)
+			sse.event("chunk", map[string]any{"c": string(pend)})
+		}
+		latency := time.Since(start).Milliseconds()
+
+		cleared := false
+		if req.ClearOnSuccess && req.KeyID > 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if err := clearKeyFailureState(target.platform.ID, req.KeyID); err == nil {
+				cleared = true
+			}
+			proxyGateway.UnblockKeyForModel(req.KeyID, target.rapi.ID)
+		}
+
+		logger.DefaultConsole().Info("service", "[RAPI-TEST] direct key-model stream test",
+			"rapi_id", target.rapi.ID, "key_id", req.KeyID, "model", target.rapi.Model,
+			"url", target.upstreamURL, "status", resp.StatusCode,
+			"latency_ms", latency, "bytes", total)
+
+		sse.event("done", map[string]any{
+			"status":     resp.StatusCode,
+			"latency_ms": latency,
+			"bytes":      total,
+			"cleared":    cleared,
+		})
+	})
+
+	// Playground relay: POST /api/playground/relay {alias, body, stream}
+	//
+	// The panel listens on web_port and the proxy on proxy_port, so a browser
+	// fetch from the panel straight to the proxy is cross-origin — and the proxy
+	// deliberately sends no CORS headers (adding them would let any website spend
+	// upstream quota). The "接口" channel of the playground was therefore dead in
+	// the browser. Relaying from the panel origin keeps the proxy's posture while
+	// still exercising the real routing chain.
+	mux.HandleFunc("/api/playground/relay", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, 405)
+			return
+		}
+		var req struct {
+			Alias  string `json:"alias"`
+			Body   string `json:"body"`
+			Stream bool   `json:"stream"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, 400, fmt.Errorf("invalid json"))
+			return
+		}
+		if strings.TrimSpace(req.Body) == "" {
+			writeJSONError(w, 400, fmt.Errorf("body 不能为空"))
+			return
+		}
+		cfg, cfgErr := config.Load()
+		if cfgErr != nil {
+			writeJSONError(w, 500, fmt.Errorf("读取配置失败: %v", cfgErr))
+			return
+		}
+		port := cfg.ProxyPort
+		if port <= 0 {
+			port = 9999
+		}
+		target := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port)
+		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, strings.NewReader(req.Body))
+		if err != nil {
+			writeJSONError(w, 500, err)
+			return
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if len(cfg.ClientKeys) > 0 {
+			httpReq.Header.Set("Authorization", "Bearer "+cfg.ClientKeys[0])
+		}
+
+		client := &http.Client{Timeout: 10 * time.Minute}
+		start := time.Now()
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			writeJSONError(w, 502, fmt.Errorf("本地网关不可达: %v", err))
+			return
+		}
+		defer resp.Body.Close()
+
+		if !req.Stream {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			data, _ := json.Marshal(map[string]any{
+				"status":     resp.StatusCode,
+				"latency_ms": time.Since(start).Milliseconds(),
+				"body":       string(body),
+			})
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(data)
+			return
+		}
+
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSONError(w, 500, fmt.Errorf("当前连接不支持流式输出"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		sse := &sseStream{w: w, f: flusher}
+		sse.event("open", map[string]any{"upstream": target})
+		sse.event("meta", map[string]any{"status": resp.StatusCode})
+
+		buf := make([]byte, 4096)
+		var pend []byte
+		var total int
+		for {
+			n, readErr := resp.Body.Read(buf)
+			if n > 0 {
+				pend = append(pend, buf[:n]...)
+				head, tail := utf8SafeSplit(pend)
+				if len(head) > 0 {
+					total += len(head)
+					sse.event("chunk", map[string]any{"c": string(head)})
+				}
+				pend = append(pend[:0], tail...)
+			}
+			if readErr != nil {
+				if readErr != io.EOF {
+					sse.event("error", map[string]any{"error": "读取本地网关响应失败: " + readErr.Error()})
+					return
+				}
+				break
+			}
+		}
+		if len(pend) > 0 {
+			total += len(pend)
+			sse.event("chunk", map[string]any{"c": string(pend)})
+		}
+		latency := time.Since(start).Milliseconds()
+		logger.DefaultConsole().Info("service", "[PLAYGROUND] relay via local gateway",
+			"alias", req.Alias, "status", resp.StatusCode, "latency_ms", latency, "bytes", total)
+		sse.event("done", map[string]any{
+			"status":     resp.StatusCode,
+			"latency_ms": latency,
+			"bytes":      total,
+		})
 	})
 
 	// Key×model capability block management (the platform revoked a key's access
@@ -3027,6 +3205,129 @@ func writeJSONError(w http.ResponseWriter, status int, err error) {
 	errResp, _ := json.Marshal(map[string]string{"error": err.Error()})
 	w.WriteHeader(status)
 	w.Write(errResp)
+}
+
+// rapiTestTarget is everything a direct key-model test needs before dialing
+// upstream: the resolved RAPI, its platform, the bearer token and the endpoint.
+// Both /api/rapis/test and /api/rapis/test/stream resolve through this so the
+// buffered and streaming paths can never drift apart.
+type rapiTestTarget struct {
+	rapi        *models.RAPIWithPlatform
+	platform    *models.Platform
+	token       string
+	upstreamURL string
+}
+
+// resolveRAPITestTarget turns a RAPI id + key id into a concrete upstream target.
+// The returned status is the HTTP status to report when err != nil (0 on success).
+// keyID=0 falls back to the platform-level token.
+func resolveRAPITestTarget(rapiID, keyID int64) (*rapiTestTarget, int, error) {
+	rapi, err := store.A().GetRAPIByID(rapiID)
+	if err != nil || rapi == nil {
+		return nil, 404, fmt.Errorf("模型不存在")
+	}
+	platform, err := store.A().GetPlatformByID(rapi.PlatformID)
+	if err != nil || platform == nil {
+		return nil, 404, fmt.Errorf("平台不存在")
+	}
+	var token string
+	if keyID > 0 {
+		keys, err := store.A().GetPlatformKeys(platform.ID)
+		if err != nil {
+			return nil, 500, err
+		}
+		var found bool
+		for i := range keys {
+			if keys[i].ID == keyID {
+				token = keys[i].Token
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, 404, fmt.Errorf("key not found")
+		}
+	} else {
+		token = platform.Token
+	}
+	if token == "" {
+		return nil, 400, fmt.Errorf("所选 Key 的 token 为空")
+	}
+
+	// Build the upstream URL from the platform base + the RAPI's model.
+	var upstreamURL string
+	if apiformat.IsGoogleNativeBaseURL(platform.BaseURL) {
+		upstreamURL = apiformat.BuildURLs(platform.BaseURL, rapi.Model, apiformat.FormatGemini)[0]
+	} else {
+		upstreamURL = apiformat.BuildURLs(platform.BaseURL, rapi.Model, apiformat.FormatOpenAI)[0]
+	}
+	return &rapiTestTarget{rapi: rapi, platform: platform, token: token, upstreamURL: upstreamURL}, 0, nil
+}
+
+// applyRAPITestAuth attaches the platform credential plus any per-RAPI custom
+// headers (JSON array of {key,value}) to an upstream test request.
+func applyRAPITestAuth(req *http.Request, target *rapiTestTarget) {
+	if apiformat.IsGoogleNativeBaseURL(target.platform.BaseURL) {
+		req.Header.Set(apiformat.GoogleAPIKeyHeader, target.token)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+target.token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if target.rapi.CustomHeaders == "" {
+		return
+	}
+	var hs []struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	}
+	if json.Unmarshal([]byte(target.rapi.CustomHeaders), &hs) != nil {
+		return
+	}
+	for _, h := range hs {
+		if h.Key != "" {
+			req.Header.Set(h.Key, h.Value)
+		}
+	}
+}
+
+// sseStream writes Server-Sent Events, flushing after every frame so the panel
+// sees each one the moment it is produced rather than when the buffer fills.
+type sseStream struct {
+	w http.ResponseWriter
+	f http.Flusher
+}
+
+// event emits one named SSE frame with a JSON payload.
+func (s *sseStream) event(name string, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, data); err != nil {
+		return
+	}
+	s.f.Flush()
+}
+
+// utf8SafeSplit splits b at the last complete rune boundary, returning the
+// decodable prefix and the trailing partial rune to carry into the next read.
+// Upstream chunk boundaries fall anywhere; a multi-byte rune cut in half would
+// otherwise be JSON-encoded as U+FFFD and corrupt CJK output.
+func utf8SafeSplit(b []byte) (head, tail []byte) {
+	if utf8.Valid(b) {
+		return b, nil
+	}
+	// Only the last few bytes can hold a partial rune; scan back one rune width.
+	for i := len(b) - 1; i >= 0 && i >= len(b)-utf8.UTFMax; i-- {
+		if !utf8.RuneStart(b[i]) {
+			continue
+		}
+		if utf8.FullRune(b[i:]) {
+			return b, nil
+		}
+		return b[:i], b[i:]
+	}
+	return b, nil
 }
 
 // platformKeyToken returns the first usable platform key token for probing,

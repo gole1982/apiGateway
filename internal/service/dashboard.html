@@ -1691,70 +1691,233 @@
         .u-muted-md { font-size: var(--fs-sm); }
         .u-muted-lg { font-size: var(--fs-body); } /* 修正历史 lg < md 的反序 */
 
-        /* ---- Playground 统一形态标签 + 对话式聊天窗口 ---- */
+        /* ---- Playground 统一形态标签 + 现代对话窗口 ---- */
         .pg-main-tabs { margin-bottom: var(--space-3); }
         .pg-main-tabs .pg-mode-tab { flex: 0 0 auto; min-width: 110px; }
         .pg-target-summary { font-size: var(--fs-base); color: var(--text-muted); }
+
+        /* 会话外壳：深色玻璃 + 顶部微光，替代原来的实心方框 */
         .pg-chat {
             display: flex; flex-direction: column;
             height: calc(100vh - 300px); min-height: 460px;
-            background: var(--bg-solid); border: 1px solid var(--border-glow);
-            border-radius: 14px; overflow: hidden;
+            position: relative;
+            background:
+                radial-gradient(120% 70% at 50% -20%, rgba(56, 189, 248, 0.10), transparent 62%),
+                var(--bg-solid);
+            border: 1px solid var(--border-glow);
+            border-radius: 18px; overflow: hidden;
+            box-shadow: 0 18px 48px -28px rgba(0, 0, 0, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.04);
         }
-        .pg-chat-stream { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
-        .pg-bubble-row { display: flex; }
-        .pg-bubble-row--user { justify-content: flex-end; }
-        .pg-bubble-row--assistant, .pg-bubble-row--system { justify-content: flex-start; }
-        .pg-bubble {
-            max-width: 78%; border-radius: 14px; padding: 12px 16px;
-            border: 1px solid rgba(255, 255, 255, 0.08); background: rgba(255, 255, 255, 0.03);
+
+        /* 消息流 */
+        .pg-chat-stream {
+            flex: 1; min-height: 0; overflow-y: auto;
+            padding: 26px 26px 14px;
+            display: flex; flex-direction: column; gap: 24px;
+            scrollbar-width: thin;
         }
-        .pg-bubble--user { background: rgba(56, 189, 248, 0.10); border-color: rgba(56, 189, 248, 0.25); }
-        .pg-bubble--assistant { background: rgba(255, 255, 255, 0.04); }
-        .pg-bubble--system { background: rgba(245, 158, 11, 0.07); border-color: rgba(245, 158, 11, 0.22); }
-        .pg-bubble-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: var(--fs-xs); color: var(--text-muted); }
-        .pg-bubble-meta select { background: transparent; border: none; color: var(--text-muted); font-size: var(--fs-xs); outline: none; }
-        .pg-bubble textarea {
-            width: 100%; min-height: 46px; background: transparent; border: none;
-            color: var(--text-primary); font-family: var(--font-sans);
-            font-size: var(--fs-body); line-height: 1.6; resize: vertical; outline: none;
+        .pg-chat-stream::-webkit-scrollbar { width: 8px; }
+        .pg-chat-stream::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.08); border-radius: 99px; }
+        .pg-chat-stream::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.16); }
+
+        /* 消息行：助手左、用户右，980px 阅读宽度（面板本身不宽，再窄就只剩空白） */
+        .pgm-row { display: flex; gap: 12px; width: 100%; max-width: 980px; margin: 0 auto; }
+        .pgm-row--user { flex-direction: row-reverse; }
+        .pgm-avatar {
+            flex: 0 0 30px; width: 30px; height: 30px; border-radius: 9px;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 11px; font-weight: 700; letter-spacing: 0.02em; user-select: none;
+            color: #04121d;
+            background: linear-gradient(135deg, #38bdf8, #22d3ee);
+            box-shadow: 0 3px 12px -4px rgba(56, 189, 248, 0.7);
         }
-        .pg-bubble-content { white-space: pre-wrap; word-break: break-word; font-size: var(--fs-body); line-height: 1.7; color: var(--text-primary); }
-        .pg-chat-empty { margin: auto; text-align: center; font-size: var(--fs-base); color: var(--text-muted); line-height: 1.8; }
-        .pg-composer { display: flex; gap: var(--space-2); align-items: flex-end; padding: 12px 16px; border-top: 1px solid rgba(255,255,255,0.06); background: rgba(0,0,0,0.2); }
+        .pgm-row--user .pgm-avatar {
+            color: #fff;
+            background: linear-gradient(135deg, #a855f7, #6366f1);
+            box-shadow: 0 3px 12px -4px rgba(168, 85, 247, 0.7);
+        }
+        .pgm-row--system .pgm-avatar {
+            color: #1a1206;
+            background: linear-gradient(135deg, #f59e0b, #f97316);
+            box-shadow: 0 3px 12px -4px rgba(245, 158, 11, 0.6);
+        }
+        .pgm-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+        .pgm-row--user .pgm-main { align-items: flex-end; }
+
+        /* 消息头：角色名 + 徽标，悬停才露操作 */
+        .pgm-head { display: flex; align-items: center; gap: 6px; min-height: 20px; }
+        .pgm-row--user .pgm-head { flex-direction: row-reverse; }
+        .pgm-role { font-size: var(--fs-caption); font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; color: var(--text-muted); }
+        .pgm-tools { display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity 0.15s; }
+        .pgm-row:hover .pgm-tools { opacity: 1; }
+        .pgm-tool {
+            display: inline-flex; align-items: center; justify-content: center;
+            width: 22px; height: 22px; padding: 0; border: none; border-radius: 6px;
+            background: transparent; color: var(--text-muted); font-size: 12px; line-height: 1;
+            cursor: pointer;
+        }
+        .pgm-tool:hover { background: rgba(255, 255, 255, 0.08); color: var(--text-primary); }
+        .pgm-tool--danger:hover { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+        .pgm-role-select {
+            height: 20px; padding: 0 4px; border-radius: 5px;
+            background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.08);
+            color: var(--text-muted); font-size: var(--fs-caption); outline: none; cursor: pointer;
+        }
+        .pgm-role-select:hover { color: var(--text-primary); border-color: rgba(56, 189, 248, 0.35); }
+
+        /* 消息体 */
+        .pgm-body { min-width: 0; max-width: 100%; }
+        .pgm-row--user .pgm-body {
+            padding: 10px 15px; border-radius: 16px 16px 4px 16px;
+            background: linear-gradient(135deg, rgba(56, 189, 248, 0.17), rgba(99, 102, 241, 0.17));
+            border: 1px solid rgba(56, 189, 248, 0.28);
+        }
+        .pgm-row--system .pgm-body {
+            max-width: 82%;
+            padding: 10px 15px; border-radius: 12px;
+            background: rgba(245, 158, 11, 0.07);
+            border: 1px solid rgba(245, 158, 11, 0.2);
+        }
+        .pgm-input {
+            display: block; width: 100%; min-width: 160px; background: transparent; border: none; outline: none;
+            resize: none; color: var(--text-primary);
+            font-family: var(--font-sans); font-size: var(--fs-md); line-height: 1.65;
+        }
+
+        /* 状态徽标 */
+        .pgm-badge {
+            display: inline-flex; align-items: center; gap: 4px;
+            padding: 1px 7px; border-radius: 99px;
+            font-size: var(--fs-caption); font-variant-numeric: tabular-nums;
+            color: var(--text-muted); background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.06);
+        }
+        .pgm-badge--ok { color: #6ee7b7; background: rgba(16, 185, 129, 0.10); border-color: rgba(16, 185, 129, 0.25); }
+        .pgm-badge--warn { color: #fcd34d; background: rgba(245, 158, 11, 0.10); border-color: rgba(245, 158, 11, 0.25); }
+        .pgm-badge--err { color: #fda4af; background: rgba(244, 63, 94, 0.10); border-color: rgba(244, 63, 94, 0.25); }
+        .pgm-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--color-success); animation: pgmPulse 1.2s ease-in-out infinite; }
+        @keyframes pgmPulse {
+            0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5); }
+            50% { opacity: 0.55; box-shadow: 0 0 0 4px rgba(16, 185, 129, 0); }
+        }
+
+        /* Markdown 正文 */
+        .pgm-md { font-size: var(--fs-md); line-height: 1.78; color: var(--text-primary); word-break: break-word; }
+        .pgm-md > :first-child { margin-top: 0; }
+        .pgm-md > :last-child { margin-bottom: 0; }
+        .pgm-md p { margin: 0 0 10px; }
+        .pgm-md h1, .pgm-md h2, .pgm-md h3, .pgm-md h4, .pgm-md h5, .pgm-md h6 { margin: 18px 0 8px; line-height: 1.35; font-weight: 650; }
+        .pgm-md h1 { font-size: 1.32em; }
+        .pgm-md h2 { font-size: 1.18em; }
+        .pgm-md h3 { font-size: 1.06em; }
+        .pgm-md ul, .pgm-md ol { margin: 0 0 10px; padding-left: 22px; }
+        .pgm-md li { margin: 3px 0; }
+        .pgm-md a { color: var(--color-primary); text-decoration: none; border-bottom: 1px solid rgba(56, 189, 248, 0.35); }
+        .pgm-md a:hover { border-bottom-color: var(--color-primary); }
+        .pgm-md strong { color: #fff; font-weight: 650; }
+        .pgm-md em { color: var(--text-secondary); }
+        .pgm-md blockquote { margin: 0 0 10px; padding: 2px 0 2px 12px; border-left: 2px solid rgba(56, 189, 248, 0.35); color: var(--text-secondary); }
+        .pgm-md hr { border: none; border-top: 1px solid rgba(255, 255, 255, 0.08); margin: 14px 0; }
+        .pgm-md code {
+            font-family: var(--font-mono); font-size: 0.88em;
+            padding: 1px 5px; border-radius: 5px;
+            background: rgba(255, 255, 255, 0.07); color: #7dd3fc;
+        }
+        .pgm-md table { border-collapse: collapse; margin: 0 0 12px; font-size: 0.94em; }
+        .pgm-md th, .pgm-md td { border: 1px solid rgba(255, 255, 255, 0.1); padding: 5px 9px; }
+        .pgm-md th { background: rgba(255, 255, 255, 0.04); font-weight: 600; }
+
+        /* 代码块 */
+        .pgm-code { margin: 0 0 12px; border-radius: 10px; overflow: hidden; border: 1px solid rgba(255, 255, 255, 0.08); background: #070b18; }
+        .pgm-code-head {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            padding: 5px 10px; font-size: var(--fs-caption); color: var(--text-muted);
+            background: rgba(255, 255, 255, 0.03); border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        }
+        .pgm-code-copy { background: none; border: none; color: var(--text-muted); font-size: var(--fs-caption); padding: 2px 6px; border-radius: 5px; cursor: pointer; }
+        .pgm-code-copy:hover { color: var(--color-primary); background: rgba(56, 189, 248, 0.1); }
+        .pgm-code pre { margin: 0; padding: 12px; overflow-x: auto; }
+        .pgm-code code { background: none; padding: 0; color: #cbd5e1; font-size: 0.86em; line-height: 1.62; }
+
+        /* 推理内容（reasoning_content）折叠块 */
+        .pgm-reason { margin: 0 0 12px; border-radius: 10px; border: 1px dashed rgba(168, 85, 247, 0.28); background: rgba(168, 85, 247, 0.05); overflow: hidden; }
+        .pgm-reason > summary {
+            display: flex; align-items: center; gap: 6px;
+            padding: 7px 12px; font-size: var(--fs-xs); color: #c4b5fd;
+            cursor: pointer; list-style: none; user-select: none;
+        }
+        .pgm-reason > summary::-webkit-details-marker { display: none; }
+        .pgm-reason > summary::before { content: '▸'; font-size: 9px; transition: transform 0.15s; }
+        .pgm-reason[open] > summary::before { transform: rotate(90deg); }
+        .pgm-reason-body {
+            padding: 0 12px 10px; max-height: 280px; overflow-y: auto;
+            font-size: var(--fs-sm); line-height: 1.72; color: var(--text-secondary);
+            white-space: pre-wrap; word-break: break-word;
+        }
+
+        /* 流式光标 */
+        .pgm-caret {
+            display: inline-block; width: 7px; height: 1.02em; margin-left: 2px;
+            vertical-align: -2px; border-radius: 2px; background: var(--color-primary);
+            animation: pgmCaret 1s steps(2, start) infinite;
+        }
+        @keyframes pgmCaret { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0.12; } }
+
+        /* 空状态 */
+        .pgm-empty { margin: auto; text-align: center; color: var(--text-muted); font-size: var(--fs-base); line-height: 1.9; }
+        .pgm-empty-icon { font-size: 28px; opacity: 0.45; margin-bottom: 10px; }
+        .pgm-empty-hint { font-size: var(--fs-xs); color: var(--text-muted); opacity: 0.75; }
+
+        /* 输入区 */
+        .pg-composer { display: flex; gap: var(--space-2); align-items: flex-end; padding: 12px 16px; border-top: 1px solid rgba(255, 255, 255, 0.06); background: rgba(0, 0, 0, 0.2); }
         .pg-composer textarea {
             flex: 1; min-height: 46px; max-height: 140px; padding: 10px 12px;
-            background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1);
+            background: rgba(0, 0, 0, 0.3); border: 1px solid rgba(255, 255, 255, 0.1);
             border-radius: var(--ctrl-radius); color: var(--text-primary);
             font-family: var(--font-sans); font-size: var(--fs-body); resize: vertical; outline: none;
         }
         .pg-composer textarea:focus { border-color: var(--color-primary); }
-        .pg-chat-footer { padding: 8px 16px; border-top: 1px solid rgba(255,255,255,0.04); margin-bottom: 0; }
+        .pg-chat-footer { padding: 8px 16px; border-top: 1px solid rgba(255, 255, 255, 0.04); margin-bottom: 0; }
         @media (max-width: 1100px) { .pg-chat { height: 62vh; } }
 
         /* ---- Playground 紧凑版：级联目标选择 + 输入框内选模型 ---- */
-        .tab-pane--playground { display: flex; flex-direction: column; height: calc(100vh - 190px); min-height: 460px; }
+        .tab-pane--playground { display: flex; flex-direction: column; height: calc(100vh - 168px); min-height: 460px; }
         .pg-main-tabs { margin-bottom: var(--space-2); flex-shrink: 0; }
         .pg-main-tabs .pg-mode-tab { flex: 0 0 auto; min-width: 92px; padding: 6px 12px; }
         .pg-kind-chips { display: inline-flex; gap: 4px; align-items: center; }
         .pg-kind-chips .chip { padding: 4px 9px; font-size: var(--fs-xs); }
         .pg-chat { flex: 1; min-height: 0; height: auto; }
-        .pg-chat-stream { padding: 14px 18px; gap: 10px; }
-        .pg-bubble { padding: 10px 14px; }
+        .pg-chat-stream { padding: 22px 22px 10px; gap: 22px; }
         .pg-composer-wrap { position: relative; flex-shrink: 0; }
-        .pg-composer { flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 14px; }
+        .pg-composer { flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 14px 12px; background: rgba(0, 0, 0, 0.28); }
         .pg-composer-bar, .pg-composer-main { display: flex; align-items: center; gap: 8px; }
         .pg-composer-main { align-items: flex-end; }
+        .pg-composer-main textarea {
+            border-radius: 12px; background: rgba(255, 255, 255, 0.03);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            transition: border-color 0.15s, box-shadow 0.15s;
+        }
+        .pg-composer-main textarea:focus {
+            border-color: rgba(56, 189, 248, 0.55);
+            box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.12);
+        }
+        .pg-composer-main .btn {
+            align-self: stretch; min-width: 74px; border-radius: 12px;
+            background: linear-gradient(135deg, #38bdf8, #6366f1);
+            border: none; color: #04121d; font-weight: 650;
+            box-shadow: 0 6px 18px -8px rgba(56, 189, 248, 0.8);
+        }
+        .pg-composer-main .btn:hover:not(:disabled) { filter: brightness(1.08); }
+        .pg-composer-main .btn:disabled { opacity: 0.45; box-shadow: none; }
         .pg-target-btn {
             display: inline-flex; align-items: center; gap: 6px;
-            max-width: 360px; padding: 5px 10px; border-radius: 8px;
+            max-width: 380px; padding: 5px 11px; border-radius: 99px;
             background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.25);
             color: var(--color-primary); font-size: var(--fs-xs); cursor: pointer;
             white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+            transition: background 0.15s, border-color 0.15s;
         }
-        .pg-target-btn:hover { background: rgba(56, 189, 248, 0.16); }
-        .pg-composer-main textarea { min-height: 44px; }
-        .pg-composer-main .btn { align-self: stretch; }
+        .pg-target-btn:hover { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.45); }
         .pg-chat-footer { flex-shrink: 0; padding: 6px 14px; gap: 8px; }
         .pg-advanced { flex: 1; min-width: 0; }
         .pg-advanced summary { cursor: pointer; font-size: var(--fs-xs); color: var(--text-muted); }
@@ -3238,34 +3401,81 @@
                     </span>
                 </div>
 
-                <!-- 对话标签：紧凑聊天窗口 -->
+                <!-- 对话标签：现代聊天窗口（支持 SSE 增量渲染） -->
                 <div v-if="playground.mode === 'chat'" class="pg-chat">
-                    <div class="pg-chat-stream">
-                        <div v-for="(m, idx) in playground.messages" :key="'pgm-'+idx" class="pg-bubble-row" :class="'pg-bubble-row--' + m.role">
-                            <div class="pg-bubble" :class="'pg-bubble--' + m.role">
-                                <div class="pg-bubble-meta">
-                                    <select v-model="m.role" title="切换角色">
-                                        <option value="system">system</option>
-                                        <option value="user">user</option>
-                                        <option value="assistant">assistant</option>
-                                    </select>
-                                    <span class="u-flex1"></span>
-                                    <button class="btn btn-secondary btn-sm" @click="playground.messages.splice(idx, 1)" :disabled="playground.messages.length <= 1" title="删除这条">✕</button>
+                    <div class="pg-chat-stream" ref="pgStreamEl" @click="pgOnStreamClick" @scroll="pgOnStreamScroll">
+                        <!-- 上下文消息（可直接编辑） -->
+                        <div v-for="(m, idx) in playground.messages" :key="'pgm-'+idx"
+                             class="pgm-row" :class="'pgm-row--' + m.role">
+                            <div class="pgm-avatar">{{ pgRoleGlyph(m.role) }}</div>
+                            <div class="pgm-main">
+                                <div class="pgm-head">
+                                    <span class="pgm-role">{{ m.role }}</span>
+                                    <span class="pgm-tools">
+                                        <select v-model="m.role" class="pgm-role-select" title="切换角色">
+                                            <option value="system">system</option>
+                                            <option value="user">user</option>
+                                            <option value="assistant">assistant</option>
+                                        </select>
+                                        <button class="pgm-tool pgm-tool--danger" title="删除这条"
+                                                :disabled="playground.messages.length <= 1"
+                                                @click="playground.messages.splice(idx, 1)">✕</button>
+                                    </span>
                                 </div>
-                                <textarea v-model="m.content" rows="2" :placeholder="m.role === 'system' ? '系统设定…' : '消息内容…'"></textarea>
+                                <div class="pgm-body">
+                                    <textarea class="pgm-input" rows="1" v-model="m.content"
+                                              @input="pgAutoGrow"
+                                              :placeholder="m.role === 'system' ? '系统设定…' : '消息内容…'"></textarea>
+                                </div>
                             </div>
                         </div>
-                        <div v-if="playground.sending || playground.response" class="pg-bubble-row pg-bubble-row--assistant">
-                            <div class="pg-bubble pg-bubble--assistant">
-                                <div class="pg-bubble-meta">
-                                    <span>模型回复</span>
-                                    <span v-if="playground.status">状态码 {{ playground.status }}</span>
-                                    <span v-if="playground.latency">{{ playground.latency }} ms</span>
+
+                        <!-- 助手回复：正文 + 推理过程，流式时逐帧追加 -->
+                        <div v-if="pgHasReply" class="pgm-row pgm-row--assistant">
+                            <div class="pgm-avatar">AI</div>
+                            <div class="pgm-main">
+                                <div class="pgm-head">
+                                    <span class="pgm-role">assistant</span>
+                                    <span v-if="playground.live.active" class="pgm-badge">
+                                        <span class="pgm-dot"></span>{{ playground.sentStream ? '流式接收中' : '接收中' }}
+                                    </span>
+                                    <span v-else-if="playground.status" class="pgm-badge"
+                                          :class="playground.status >= 400 ? 'pgm-badge--err' : 'pgm-badge--ok'">{{ playground.status }}</span>
+                                    <span v-if="playground.latency" class="pgm-badge">{{ playground.latency }} ms</span>
+                                    <span v-if="playground.live.ttft" class="pgm-badge">首字 {{ playground.live.ttft }} ms</span>
+                                    <span v-if="playground.live.finishReason === 'length'" class="pgm-badge pgm-badge--warn"
+                                          title="上游因 max_tokens 上限中断生成，正文可能不完整">输出被截断</span>
+                                    <span class="pgm-tools">
+                                        <button class="pgm-tool" title="复制回复" @click="pgCopyReply">⧉</button>
+                                    </span>
                                 </div>
-                                <div class="pg-bubble-content">{{ playground.sending ? '正在回复…' : playground.response }}</div>
+
+                                <details v-if="playground.live.reasoning" class="pgm-reason" :open="playground.live.reasoningOpen">
+                                    <summary>思考过程 · {{ playground.live.reasoning.length }} 字</summary>
+                                    <div class="pgm-reason-body">{{ playground.live.reasoning }}</div>
+                                </details>
+
+                                <div v-if="playground.live.error" class="pgm-md" style="color:#fda4af;">{{ playground.live.error }}</div>
+                                <template v-else>
+                                    <div v-if="pgReplyHtml" class="pgm-md" v-html="pgReplyHtml"></div>
+                                    <div v-else-if="!playground.live.active" class="pgm-md" style="color:var(--text-muted);">
+                                        {{ pgEmptyReplyNote }}
+                                    </div>
+                                    <span v-if="playground.live.active" class="pgm-caret"></span>
+                                </template>
+
+                                <div v-if="playground.live.usage" class="pgm-badge" style="align-self:flex-start;">
+                                    tokens {{ playground.live.usage.prompt_tokens ?? '?' }} → {{ playground.live.usage.completion_tokens ?? '?' }}
+                                </div>
                             </div>
                         </div>
-                        <div v-if="!playground.sending && !playground.response" class="pg-chat-empty">先在输入框里选好测试目标，再输入一句话开始对话。</div>
+
+                        <!-- 空状态 -->
+                        <div v-if="!pgHasReply && !playground.sending && !playground.messages.length" class="pgm-empty">
+                            <div class="pgm-empty-icon">💬</div>
+                            <div>选好目标，发一句话就能开始调试。</div>
+                            <div class="pgm-empty-hint">Enter 发送 · Shift+Enter 换行 · 流式开关在下方「高级选项」</div>
+                        </div>
                     </div>
 
                     <div class="pg-composer-wrap">
@@ -3324,7 +3534,7 @@
                             <summary>高级选项</summary>
                             <div class="pg-advanced-body">
                                 <div class="form-group"><label>Temperature</label><input type="number" step="0.1" min="0" max="2" class="form-control" v-model="playground.params.temperature"></div>
-                                <div class="form-group"><label>Max Tokens</label><input type="number" step="1" min="1" class="form-control" v-model="playground.params.maxTokens"></div>
+                                <div class="form-group"><label>Max Tokens</label><input type="number" step="1" min="1" class="form-control" v-model="playground.params.maxTokens" placeholder="留空=上游默认"></div>
                                 <label class="checkbox-container"><input type="checkbox" v-model="playground.stream"><span>流式输出</span></label>
                                 <label v-if="playground.targetKind === 'rapi'" class="checkbox-container"><input type="checkbox" v-model="playground.clearOnSuccess"><span>成功后恢复 Key</span></label>
                             </div>
@@ -4796,10 +5006,10 @@
                     rapiId: '',
                     lapiAlias: '',
                     mode: 'chat',                   // 'chat' 对话模式 | 'raw' 报文模式
-                    messages: [{ role: 'user', content: '用中文写一首关于API网关高可用的四句短诗。' }],
+                    messages: [],
                     params: { temperature: '0.7', maxTokens: '' },
                     rawBody: '',
-                    stream: false,
+                    stream: true,
                     clearOnSuccess: true,
                     sending: false,
                     status: 0,
@@ -4814,6 +5024,18 @@
                     responseNote: '',      // 当前展示方式的说明
                     sentMode: 'chat',      // 发送那一刻的编辑器模式
                     sentStream: false,     // 发送那一刻是否流式
+                    // 对话渲染状态：正文 / 推理过程分开攒，流式时逐帧追加。
+                    live: {
+                        active: false,     // 正在接收
+                        done: false,       // 本轮已结束（用于区分「空回复」与「还没发」）
+                        content: '',       // 助手正文（markdown 源）
+                        reasoning: '',     // reasoning_content / reasoning
+                        reasoningOpen: false,
+                        error: '',
+                        finishReason: '',
+                        ttft: 0,           // 首字延迟 ms
+                        usage: null,
+                    },
                 });
 
                 // TRAFFIC CHART instance
@@ -7155,76 +7377,401 @@
                     return (parsed && typeof parsed === 'object') ? JSON.stringify(parsed, null, 2) : text;
                 };
 
-                // 从 OpenAI 兼容响应（含 SSE 流）里提取助手回复正文；取不到返回空串。
-                const pgExtractText = (raw) => {
-                    if (!raw) return '';
-                    if (/(^|\n)data:/.test(raw)) {
-                        let out = '';
-                        for (const line of raw.split(/\r?\n/)) {
-                            const s = line.trim();
-                            if (!s.startsWith('data:')) continue;
-                            const payload = s.slice(5).trim();
-                            if (!payload || payload === '[DONE]') continue;
-                            const obj = tryParseJSON(payload);
-                            if (!obj || typeof obj !== 'object') continue;
-                            const c = (obj.choices || [])[0] || {};
-                            const part = (c.delta && c.delta.content) ?? (c.message && c.message.content) ?? c.text ?? '';
-                            if (typeof part === 'string') out += part;
+                // ================= 对话渲染（markdown + 流式增量） =================
+                // 依赖 CDN 的 markdown 库在这个内嵌页面里不可用（离线/内网部署），
+                // 所以自带一个够用的子集：代码块、行内代码、粗斜体、标题、列表、
+                // 引用、链接、分割线。先抽代码块 → 整体转义 → 再回填行内标记，
+                // 保证 v-html 注入的永远是受控标签。
+
+                const pgEscapeHtml = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
+                    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+                ));
+
+                const pgMarkdown = (src) => {
+                    if (!src) return '';
+                    const blocks = [];
+                    const inlines = [];
+                    let text = String(src);
+
+                    // 1) 围栏代码块。先收已闭合的，再把流式中未闭合的尾巴也当代码块，
+                    //    否则半截 ``` 会让后面所有内容错位成正文。
+                    text = text.replace(/```([\w+#.-]*)[ \t]*\r?\n?([\s\S]*?)```/g, (_m, lang, code) => {
+                        blocks.push({ lang: lang || 'text', code });
+                        return `\u0000B${blocks.length - 1}\u0000`;
+                    });
+                    text = text.replace(/```([\w+#.-]*)[ \t]*\r?\n?([\s\S]*)$/, (_m, lang, code) => {
+                        blocks.push({ lang: lang || 'text', code });
+                        return `\u0000B${blocks.length - 1}\u0000`;
+                    });
+
+                    // 2) 行内代码先占位，避免内容里的 * _ 被后面的强调规则吃掉。
+                    text = text.replace(/`([^`\n]+)`/g, (_m, code) => {
+                        inlines.push(code);
+                        return `\u0000I${inlines.length - 1}\u0000`;
+                    });
+
+                    // 3) 整体转义，之后的规则只操作我们自己的标签。
+                    text = pgEscapeHtml(text);
+
+                    // 4) 块级元素
+                    text = text.replace(/^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*$/gm,
+                        (_m, h, t) => `<h${h.length}>${t}</h${h.length}>`);
+                    text = text.replace(/^[ \t]{0,3}&gt;[ \t]?(.*)$/gm, (_m, t) => `<blockquote>${t}</blockquote>`);
+                    text = text.replace(/^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/gm, '<hr>');
+
+                    // 5) 行内强调与链接（链接只放行 http/https）
+                    text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+                    text = text.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+                    text = text.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+                    text = text.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+                    text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+                        '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+
+                    // 6) 无序列表：逐行收集连续的 - * + 项
+                    const out = [];
+                    let inList = false;
+                    for (const line of text.split('\n')) {
+                        const li = /^[ \t]*[-*+][ \t]+(.+)$/.exec(line);
+                        if (li) {
+                            if (!inList) { out.push('<ul>'); inList = true; }
+                            out.push(`<li>${li[1]}</li>`);
+                            continue;
                         }
-                        return out;
+                        if (inList) { out.push('</ul>'); inList = false; }
+                        out.push(line);
                     }
-                    const obj = tryParseJSON(raw);
-                    if (!obj || typeof obj !== 'object' || !Array.isArray(obj.choices)) return '';
-                    const c = obj.choices[0] || {};
-                    const content = (c.message && c.message.content) ?? (c.delta && c.delta.content) ?? c.text;
-                    return typeof content === 'string' ? content : '';
+                    if (inList) out.push('</ul>');
+                    text = out.join('\n');
+
+                    // 7) 段落：空行分段，段内单换行转 <br>；纯占位符不包 <p>
+                    text = text.split(/\n{2,}/).map((chunk) => {
+                        const t = chunk.trim();
+                        if (!t) return '';
+                        if (/^\u0000B\d+\u0000$/.test(t)) return t;
+                        if (/^<(h[1-6]|ul|ol|blockquote|pre|hr|div|table)/.test(t)) return t;
+                        return `<p>${t.replace(/\n/g, '<br>')}</p>`;
+                    }).filter(Boolean).join('\n');
+
+                    // 8) 回填占位符
+                    text = text.replace(/\u0000B(\d+)\u0000/g, (_m, i) => {
+                        const b = blocks[Number(i)];
+                        if (!b) return '';
+                        return '<div class="pgm-code">'
+                            + `<div class="pgm-code-head"><span>${pgEscapeHtml(b.lang)}</span>`
+                            + '<button type="button" class="pgm-code-copy" data-copy-code>复制</button></div>'
+                            + `<pre><code>${pgEscapeHtml(b.code.replace(/\n$/, ''))}</code></pre></div>`;
+                    });
+                    text = text.replace(/\u0000I(\d+)\u0000/g, (_m, i) => `<code>${pgEscapeHtml(inlines[Number(i)])}</code>`);
+
+                    return text;
+                };
+
+                const pgStreamEl = ref(null);
+                const pgHasReply = computed(() => {
+                    const lv = playground.live;
+                    return !!(lv.active || lv.done || lv.content || lv.reasoning || lv.error);
+                });
+                const pgReplyHtml = computed(() => pgMarkdown(playground.live.content));
+                const pgEmptyReplyNote = computed(() => {
+                    const lv = playground.live;
+                    if (lv.reasoning) {
+                        return '模型只产出了思考过程，正文为空 —— 多半是 max_tokens 被推理占满（finish_reason=length）。调大 Max Tokens 再试。';
+                    }
+                    if (playground.sentMode === 'raw') {
+                        return '本次从「报文」标签发送，完整返回见「报文」标签。';
+                    }
+                    return '上游没有返回正文，完整返回见「报文」标签。';
+                });
+
+                // 增量先进普通变量，按 ~60ms 节流刷进响应式状态：每个 token 都改
+                // reactive 会让整棵组件树重渲染，长回复直接卡死。
+                let pgPending = { content: '', reasoning: '' };
+                let pgFlushTimer = 0;
+                let pgRawBuf = '';        // 上游 SSE 行缓冲（跨 chunk 的半行）
+                let pgRawAccum = '';      // 完整原始返回，结束时一次性写回 responseRaw
+                let pgFirstByteAt = 0;
+                let pgStartedAt = 0;
+                let pgAutoScroll = true;
+
+                const pgFlushLive = () => {
+                    pgFlushTimer = 0;
+                    if (pgPending.content) { playground.live.content += pgPending.content; pgPending.content = ''; }
+                    if (pgPending.reasoning) { playground.live.reasoning += pgPending.reasoning; pgPending.reasoning = ''; }
+                    pgScrollChat();
+                };
+                const pgScheduleFlush = () => {
+                    if (!pgFlushTimer) pgFlushTimer = setTimeout(pgFlushLive, 60);
+                };
+
+                // 把上游 OpenAI 兼容帧喂进增量缓冲。chunk 可能是半行，按行缓存。
+                const pgFeedUpstream = (chunk) => {
+                    pgRawBuf += chunk;
+                    let nl;
+                    while ((nl = pgRawBuf.indexOf('\n')) >= 0) {
+                        const line = pgRawBuf.slice(0, nl).trim();
+                        pgRawBuf = pgRawBuf.slice(nl + 1);
+                        if (!line.startsWith('data:')) continue;
+                        const payload = line.slice(5).trim();
+                        if (!payload || payload === '[DONE]') continue;
+                        const obj = tryParseJSON(payload);
+                        if (!obj || typeof obj !== 'object') continue;
+                        const c = (Array.isArray(obj.choices) && obj.choices[0]) || {};
+                        const d = c.delta || {};
+                        const msg = c.message || {};
+                        const piece = typeof d.content === 'string' ? d.content
+                            : (typeof msg.content === 'string' ? msg.content : '');
+                        const think = typeof d.reasoning_content === 'string' ? d.reasoning_content
+                            : (typeof d.reasoning === 'string' ? d.reasoning
+                                : (typeof msg.reasoning_content === 'string' ? msg.reasoning_content
+                                    : (typeof msg.reasoning === 'string' ? msg.reasoning : '')));
+                        if (piece) pgPending.content += piece;
+                        if (think) {
+                            pgPending.reasoning += think;
+                            // 推理模型先吐思维链：展开给用户看，别让他对着空白等。
+                            playground.live.reasoningOpen = true;
+                        }
+                        if (c.finish_reason) playground.live.finishReason = c.finish_reason;
+                        if (obj.usage) playground.live.usage = obj.usage;
+                    }
+                    pgScheduleFlush();
+                };
+
+                // 非流式响应：一次性解析正文 / 推理 / 用量。
+                const pgApplyFullResponse = (raw) => {
+                    pgRawAccum = raw || '';
+                    const obj = tryParseJSON(pgRawAccum);
+                    if (!obj || typeof obj !== 'object') {
+                        // 有些上游无视 stream:false，照样回 SSE 帧；按帧解析比直接
+                        // 判定「不是 JSON」有用得多。
+                        if (/(^|\n)data:/.test(pgRawAccum)) {
+                            pgFeedUpstream(pgRawAccum);
+                            pgFlushLive();
+                            if (playground.live.content || playground.live.reasoning) return;
+                        }
+                        playground.live.error = '上游返回的不是 JSON，完整返回见「报文」标签。';
+                        return;
+                    }
+                    const c = (Array.isArray(obj.choices) && obj.choices[0]) || {};
+                    const msg = c.message || {};
+                    const content = typeof msg.content === 'string' ? msg.content
+                        : (typeof c.text === 'string' ? c.text : '');
+                    const think = typeof msg.reasoning_content === 'string' ? msg.reasoning_content
+                        : (typeof msg.reasoning === 'string' ? msg.reasoning : '');
+                    playground.live.content = content;
+                    playground.live.reasoning = think;
+                    // 纯推理模型（正文为空）直接把思考过程摊开，否则用户只看到空白。
+                    playground.live.reasoningOpen = !!think && !content;
+                    if (c.finish_reason) playground.live.finishReason = c.finish_reason;
+                    if (obj.usage) playground.live.usage = obj.usage;
+                    if (!content && !think) {
+                        playground.live.error = obj.error
+                            ? `上游错误：${typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error)}`
+                            : '响应里没有 choices[].message.content，完整返回见「报文」标签。';
+                    }
                 };
 
                 const pgResetResponse = () => {
                     playground.response = '';
                     playground.responseRaw = '';
                     playground.responseNote = '';
+                    playground.live.active = false;
+                    playground.live.done = false;
+                    playground.live.content = '';
+                    playground.live.reasoning = '';
+                    playground.live.reasoningOpen = false;
+                    playground.live.error = '';
+                    playground.live.finishReason = '';
+                    playground.live.ttft = 0;
+                    playground.live.usage = null;
+                    pgPending = { content: '', reasoning: '' };
+                    pgRawBuf = '';
+                    pgRawAccum = '';
+                    pgFirstByteAt = 0;
+                    if (pgFlushTimer) { clearTimeout(pgFlushTimer); pgFlushTimer = 0; }
                 };
 
-                // 按「发送那一刻」的模式渲染；完整返回始终留在 responseRaw 供随时切换。
-                const pgRenderResponse = () => {
-                    const raw = playground.responseRaw;
-                    if (!raw) { playground.response = ''; playground.responseNote = ''; return; }
-                    if (playground.sentMode === 'raw') {
-                        playground.response = raw;
-                        playground.responseNote = '报文模式 · 完整原始返回已显示在右侧';
+                // 我方 SSE 信封（open / meta / chunk / done / error）：
+                // chunk 里装的是上游原始字节片段，转交 pgFeedUpstream 增量解析。
+                const pgHandleEnvelope = (block) => {
+                    let evt = 'message';
+                    const dataLines = [];
+                    for (const line of block.split('\n')) {
+                        if (line.startsWith('event:')) evt = line.slice(6).trim();
+                        else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+                    }
+                    const raw = dataLines.join('\n');
+                    if (!raw) return;
+                    const data = tryParseJSON(raw);
+
+                    if (evt === 'meta') {
+                        if (data && data.status) playground.status = data.status;
                         return;
                     }
-                    const text = pgExtractText(raw);
-                    if (text) {
-                        playground.response = text;
-                        playground.responseNote = playground.sentStream
-                            ? '对话模式 · 流式片段已拼成连续回复（原始帧见「报文」标签）'
-                            : '对话模式 · 只展示回复正文（完整返回见「报文」标签）';
-                    } else {
-                        playground.response = raw;
-                        playground.responseNote = '对话模式 · 未能提取正文，已回退完整返回';
+                    if (evt === 'error') {
+                        playground.live.error = (data && data.error) || '上游返回错误';
+                        return;
                     }
-                    pgScrollChat();
+                    if (evt === 'done') {
+                        if (data) {
+                            if (data.status) playground.status = data.status;
+                            if (data.latency_ms) playground.latency = data.latency_ms;
+                            if (data.cleared) {
+                                showToast('已恢复', 'Key 直测成功，失败标记已清除，已重新加入调度池', 'success');
+                                refreshData();
+                            }
+                        }
+                        return;
+                    }
+                    if (evt === 'chunk' && data && typeof data.c === 'string') {
+                        if (!pgFirstByteAt) {
+                            pgFirstByteAt = performance.now();
+                            playground.live.ttft = Math.round(pgFirstByteAt - pgStartedAt);
+                        }
+                        pgRawAccum += data.c;
+                        pgFeedUpstream(data.c);
+                    }
+                };
+
+                const pgConsumeSSE = async (resp) => {
+                    const reader = resp.body.getReader();
+                    const decoder = new TextDecoder('utf-8');
+                    let buf = '';
+                    while (true) {
+                        const { value, done } = await reader.read();
+                        if (done) break;
+                        buf += decoder.decode(value, { stream: true });
+                        let idx;
+                        while ((idx = buf.indexOf('\n\n')) >= 0) {
+                            pgHandleEnvelope(buf.slice(0, idx));
+                            buf = buf.slice(idx + 2);
+                        }
+                    }
+                    if (buf.trim()) pgHandleEnvelope(buf);
+                };
+
+                // 直测上游：流式走 /api/rapis/test/stream（逐帧回传），
+                // 非流式仍走 /api/rapis/test（一次性 JSON）。
+                const pgSendUpstream = async (payload) => {
+                    const url = playground.sentStream ? '/api/rapis/test/stream' : '/api/rapis/test';
+                    const r = await fetch(url, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            rapi_id: Number(playground.rapiId),
+                            key_id: Number(playground.keyId) || 0,
+                            body: JSON.stringify(payload),
+                            clear_on_success: !!playground.clearOnSuccess
+                        })
+                    });
+                    const ctype = r.headers.get('content-type') || '';
+                    if (playground.sentStream && r.ok && ctype.includes('text/event-stream')) {
+                        await pgConsumeSSE(r);
+                        return;
+                    }
+                    const data = await r.json().catch(() => ({}));
+                    if (data.status !== undefined) {
+                        playground.status = data.status || r.status;
+                        playground.latency = data.latency_ms || 0;
+                        pgApplyFullResponse(data.body || '(空响应)');
+                        if (data.cleared) {
+                            showToast('已恢复', 'Key 直测成功，失败标记已清除，已重新加入调度池', 'success');
+                            refreshData();
+                        }
+                    } else {
+                        playground.status = r.status || 0;
+                        playground.live.error = data.error ? `错误: ${data.error}` : '请求失败';
+                    }
+                };
+
+                // 走本地网关中继端口。浏览器不能直接跨端口请求代理（代理不发 CORS，
+                // 这是刻意的：放开等于让任意网站花上游额度），改由面板同源转发。
+                const pgSendGateway = async (payload) => {
+                    const r = await fetch('/api/playground/relay', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            alias: playground.lapiAlias,
+                            body: JSON.stringify(payload),
+                            stream: !!playground.sentStream
+                        })
+                    });
+                    const ctype = r.headers.get('content-type') || '';
+                    if (playground.sentStream && r.ok && ctype.includes('text/event-stream')) {
+                        await pgConsumeSSE(r);
+                        return;
+                    }
+                    const data = await r.json().catch(() => ({}));
+                    if (data.status !== undefined) {
+                        playground.status = data.status || r.status;
+                        playground.latency = data.latency_ms || 0;
+                        pgApplyFullResponse(data.body || '(空响应)');
+                    } else {
+                        playground.status = r.status || 0;
+                        playground.live.error = data.error ? `错误: ${data.error}` : '请求失败';
+                    }
                 };
 
                 const pgScrollChat = () => {
+                    if (!pgAutoScroll) return;
                     nextTick(() => {
-                        const el = document.querySelector('.pg-chat-stream');
+                        const el = pgStreamEl.value;
                         if (el) el.scrollTop = el.scrollHeight;
                     });
                 };
+                const pgOnStreamScroll = () => {
+                    const el = pgStreamEl.value;
+                    if (!el) return;
+                    // 贴底才继续跟随，用户往上翻就别抢滚动条。
+                    pgAutoScroll = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+                };
+
+                const pgRoleGlyph = (role) => ({ system: 'SYS', user: 'YOU', assistant: 'AI' }[role] || 'USR');
+
+                // 消息输入框随内容长高，避免长 prompt 被压在 1 行里。
+                const pgAutoGrow = (e) => {
+                    const el = e && e.target;
+                    if (!el) return;
+                    el.style.height = 'auto';
+                    el.style.height = Math.min(el.scrollHeight, 220) + 'px';
+                };
+
+                const pgCopyReply = async () => {
+                    const text = playground.live.content || '';
+                    if (!text) return;
+                    try {
+                        await navigator.clipboard.writeText(text);
+                        showToast('已复制', '回复正文已复制到剪贴板', 'success');
+                    } catch (_) {
+                        showToast('复制失败', '浏览器拒绝了剪贴板写入', 'error');
+                    }
+                };
+
+                // 代码块「复制」用事件委托：v-html 内的按钮没法绑 Vue 事件。
+                const pgOnStreamClick = async (e) => {
+                    const btn = e.target.closest('[data-copy-code]');
+                    if (!btn) return;
+                    const code = btn.closest('.pgm-code') && btn.closest('.pgm-code').querySelector('code');
+                    if (!code) return;
+                    try {
+                        await navigator.clipboard.writeText(code.textContent || '');
+                        const old = btn.textContent;
+                        btn.textContent = '已复制';
+                        setTimeout(() => { btn.textContent = old; }, 1200);
+                    } catch (_) { /* 剪贴板不可用时静默失败 */ }
+                };
+
                 // 对话标签：输入框内容作为一条 user 消息加入上下文，再发送。
                 const pgSendChat = async () => {
                     const text = (playground.draft || '').trim();
                     if (!text || playground.sending) return;
                     playground.messages.push({ role: 'user', content: text });
                     playground.draft = '';
+                    pgAutoScroll = true;
                     pgScrollChat();
                     await pgSend();
                 };
                 const pgClearChat = () => {
-                    playground.messages = [{ role: 'user', content: '' }];
+                    playground.messages = [];
                     playground.draft = '';
                     pgResetResponse();
                     playground.status = 0;
@@ -7264,8 +7811,11 @@
                     playground.mode = 'chat';
                     playground.messages = [{ role: 'user', content: 'ping' }];
                     playground.draft = '';
-                    playground.params.maxTokens = '16';
-                    playground.stream = false;
+                    // 这里曾经写死 16 —— 对推理模型来说 16 token 全被 reasoning_content
+                    // 吃掉，正文一个字都出不来（finish_reason=length），界面只能看到
+                    // 一坨原始报文。512 够 ping 出完整短回复，又不会烧太多额度。
+                    playground.params.maxTokens = '512';
+                    playground.stream = true;
                     playground.clearOnSuccess = true;
                     playground.sending = false;
                     playground.status = 0;
@@ -7298,7 +7848,7 @@
 
                     const payload = pgBuildPayload();
                     if (payload === null) {
-                        playground.response = 'JSON 报文格式错误，请检查大括号和键值引号。';
+                        showToast('发送失败', 'JSON 报文格式错误，请检查大括号和键值引号', 'error');
                         return;
                     }
 
@@ -7308,9 +7858,10 @@
                     playground.sentStream = !!playground.stream;
                     playground.status = 0;
                     playground.latency = 0;
-                    playground.response = playground.channel === 'upstream'
-                        ? '正在用所选 Key 直测上游端点...'
-                        : '正在向本地 API 网关中继端口提交测试 Payload...';
+                    playground.live.active = true;
+                    pgStartedAt = performance.now();
+                    pgAutoScroll = true;
+                    pgScrollChat();
 
                     // Inject target model + stream flag per channel.
                     let rapi = null;
@@ -7322,63 +7873,32 @@
                     }
                     payload.stream = !!playground.stream;
 
-                    const startedAt = performance.now();
                     try {
                         if (playground.channel === 'upstream') {
-                            // Direct key-model test, bypassing the routing chain.
-                            const r = await fetch('/api/rapis/test', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    rapi_id: Number(playground.rapiId),
-                                    key_id: Number(playground.keyId) || 0,
-                                    body: JSON.stringify(payload),
-                                    clear_on_success: !!playground.clearOnSuccess
-                                })
-                            });
-                            const data = await r.json().catch(() => ({}));
-                            if (data.status !== undefined) {
-                                playground.status = data.status || r.status;
-                                playground.latency = data.latency_ms || 0;
-                                playground.responseRaw = pgFormatBody(data.body || '(空响应)');
-                                pgRenderResponse();
-                                if (data.cleared) {
-                                    showToast('已恢复', 'Key 直测成功，失败标记已清除，已重新加入调度池', 'success');
-                                    refreshData();
-                                }
-                            } else {
-                                playground.status = r.status || 0;
-                                playground.response = data.error ? `错误: ${data.error}` : '请求失败';
-                            }
+                            await pgSendUpstream(payload);
                         } else {
-                            // Client-style request through the local gateway proxy.
-                            const r = await fetch(`http://localhost:${stats.value.proxy_port || 9999}/v1/chat/completions`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify(payload)
-                            });
-                            playground.status = r.status;
-                            pgResetResponse();
-                            if (playground.stream && r.ok) {
-                                const reader = r.body.getReader();
-                                const decoder = new TextDecoder();
-                                while (true) {
-                                    const { value, done } = await reader.read();
-                                    if (done) break;
-                                    playground.responseRaw += decoder.decode(value, { stream: true });
-                                    pgRenderResponse();
-                                }
-                            } else {
-                                const text = await r.text();
-                                playground.responseRaw = pgFormatBody(text);
-                                pgRenderResponse();
-                            }
-                            playground.latency = Math.round(performance.now() - startedAt);
+                            await pgSendGateway(payload);
                         }
                     } catch (e) {
-                        playground.response = (playground.channel === 'upstream' ? '直测请求失败：' : '中继端口连接失败，请确认网关处于运行状态。') + e.message;
+                        playground.live.error = (playground.channel === 'upstream' ? '直测请求失败：' : '中继端口连接失败，请确认网关处于运行状态。') + e.message;
                     } finally {
+                        pgFlushLive();              // 把缓冲里的尾巴刷进 UI
+                        playground.live.active = false;
+                        playground.live.done = true;
+                        // 正文出来了就把思考过程收起，别让推理占满屏幕；
+                        // 纯推理模型（正文为空）则保持展开，否则用户只看到空白。
+                        if (playground.live.reasoning) {
+                            playground.live.reasoningOpen = !playground.live.content;
+                        }
+                        if (!playground.latency && pgStartedAt) {
+                            playground.latency = Math.round(performance.now() - pgStartedAt);
+                        }
+                        playground.responseRaw = pgFormatBody(pgRawAccum);
+                        playground.responseNote = playground.sentStream
+                            ? '对话模式 · 流式片段已拼成连续回复（原始帧见「报文」标签）'
+                            : '对话模式 · 只展示回复正文（完整返回见「报文」标签）';
                         playground.sending = false;
+                        pgScrollChat();
                     }
                 };
 
@@ -7735,6 +8255,8 @@
                     // Playground
                     playground, pgKeys, pgRapis, pgSwitchMode, pgSend, pgSendChat, pgClearChat, testResendRequest,
                     pgTargetSummary, pgTogglePicker, pgSetTargetKind, pgPickPlatform, pgPickKey, pgPickRapi, pgPickLapi,
+                    pgStreamEl, pgHasReply, pgReplyHtml, pgEmptyReplyNote,
+                    pgRoleGlyph, pgAutoGrow, pgCopyReply, pgOnStreamClick, pgOnStreamScroll,
                     removeToast
                 };
             }

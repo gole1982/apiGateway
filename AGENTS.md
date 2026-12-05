@@ -171,4 +171,21 @@ CGO_ENABLED=0 go build -o /tmp/gateway ./cmd/gateway
   后历史调用立刻对不上，面板显示"暂无调用记录"并回显匹配键——这是刻意的，别改成模糊匹配
   （同 alias 跨平台会串数据）。分桶用 `strftime(..., 'localtime')`，SQLite 默认是 UTC
   （`GetHourlyDistribution` 的历史口径就是 UTC，别照抄）。
+- **Playground 两个通道各有专属端点，浏览器绝不直连 `proxy_port`**：直测上游走
+  `/api/rapis/test`（同步 JSON）/ `/api/rapis/test/stream`（SSE 信封）；接口通道走
+  `/api/playground/relay`（服务端转发到 `127.0.0.1:proxy_port`，有 `client_keys` 时自动带上）。
+  **代理端口刻意不发 CORS 头**——放开等于让任意网站花上游额度。历史上「接口」通道直接在
+  浏览器里 `fetch('http://localhost:proxy_port/...')`，跨端口必被 CORS 拦死（`No
+  'Access-Control-Allow-Origin'`），该通道其实一直是坏的；改成同源中继后才真正可用。
+- **两个流式端点的 chunk 必须过 `utf8SafeSplit`**：上游 chunk 边界可以落在多字节字符中间，
+  直接 `string(buf)` 会被 `json.Marshal` 替换成 U+FFFD，中文回复整段花掉。
+  `TestUTF8SafeSplit` 覆盖逐字节喂入的最坏情况。
+- **SSE 信封是自定的 `open/meta/chunk/done/error`**，不是裸转发上游帧：面板要靠它拿到状态码、
+  延迟和 `cleared` 结果，一次往返搞定；chunk 内容用 JSON 包装，避免上游帧里的换行拆散事件流。
+- **对话渲染绝不回退成原始报文**：`content` 为空时按顺序回退 `reasoning_content`/`reasoning`，
+  再不行才给一句人话提示。早期实现正文取不到就把整段 JSON 糊在气泡里，用户完全看不懂
+  （典型场景：推理模型 + 小 max_tokens，正文没开始就被 `finish_reason=length` 截断）。
+- **`testRapiInPlayground` 的 maxTokens 不能写死小值**：曾固定 16，对推理模型（如
+  DeepSeek-V4.1-Flash）等于把配额全给 `reasoning_content`，正文一个字都出不来。现为 512。
+
 
