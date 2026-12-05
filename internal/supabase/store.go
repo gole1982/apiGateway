@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,10 +181,23 @@ func f64ToID(rows []map[string]any) int64 {
 	if len(rows) == 0 {
 		return 0
 	}
-	if f, ok := rows[0]["id"].(float64); ok {
-		return int64(f)
+	id, _ := anyID(rows[0]["id"])
+	return id
+}
+
+// anyID 把 PostgREST/JSON 里的 id 值统一成 int64。生产环境是 float64，
+// 测试 mock 常写成 int/int64 —— 三种都认，避免两套解析口径。
+func anyID(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	default:
+		return 0, false
 	}
-	return 0
 }
 
 func truncateBody(b []byte) string {
@@ -411,23 +425,166 @@ func (s *Store) DeletePlatformKey(keyID int64) error {
 	return nil
 }
 
-// SetPlatformKeys：整平台密钥列表替换。PostgREST 无跨表事务 → 先删后插两步
-// （单写者约定下可接受；中途失败重试即可，幂等）。
+// credSnapshot 是整平台凭据替换前的绑定快照。
+//
+// 中心 SetPlatformKeys 是「先 DELETE 该平台全部 credential，再逐条 POST」，
+// 插入不带 id → 中心自增分配新 id；而 endpoint_credential.credential_id 是
+// ON DELETE CASCADE，旧绑定随行一起消失。不重建就等于把所有端点退回
+// 「绑定空 = 使用平台全部凭据」——每保存一次 Key 列表静默放大一次权限。
+type credSnapshot struct {
+	hashByID map[int64]string  // 旧 credential id → token_hash（空 token 为 ""）
+	binds    map[int64][]int64 // 本平台 rapi id → 旧 credential id 列表
+}
+
+// snapshotCredentials 读删除前的凭据与绑定。定义表规模小，全表读可接受。
+func (s *Store) snapshotCredentials(platformID int64) (*credSnapshot, error) {
+	pid := strconv.FormatInt(platformID, 10)
+
+	credRows, err := s.callList(tblCred, "select=id,token_hash&platform_id=eq."+pid)
+	if err != nil {
+		return nil, err
+	}
+	snap := &credSnapshot{
+		hashByID: make(map[int64]string, len(credRows)),
+		binds:    map[int64][]int64{},
+	}
+	for _, r := range credRows {
+		id, ok := anyID(r["id"])
+		if !ok {
+			continue
+		}
+		h, _ := r["token_hash"].(string)
+		snap.hashByID[id] = h
+	}
+	if len(snap.hashByID) == 0 {
+		return snap, nil // 没有旧凭据 → 不可能有绑定需要恢复
+	}
+
+	// 只关心本平台端点：别的端点的绑定不该被这次替换影响。
+	rapiRows, err := s.callList(tblRAPI, "select=id&platform_id=eq."+pid)
+	if err != nil {
+		return nil, err
+	}
+	own := make(map[int64]bool, len(rapiRows))
+	for _, r := range rapiRows {
+		if id, ok := anyID(r["id"]); ok {
+			own[id] = true
+		}
+	}
+	if len(own) == 0 {
+		return snap, nil
+	}
+	bindRows, err := s.callList(tblBind, "select=rapi_id,credential_id")
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range bindRows {
+		rid, ok1 := anyID(r["rapi_id"])
+		cid, ok2 := anyID(r["credential_id"])
+		if !ok1 || !ok2 || !own[rid] {
+			continue
+		}
+		snap.binds[rid] = append(snap.binds[rid], cid)
+	}
+	return snap, nil
+}
+
+// restoreBindings 把旧绑定映射到重建后的 credential 上。
+//
+// 只还原「原本就明确绑定」的端点，且只还原能映射到的成员：
+//   - 旧绑定为空 → 保持空。中心 replaceBindings("") 会留下零行，零行在
+//     store/gateway 两侧都解释为「该平台全部凭据」，所以「全池」端点无需
+//     任何行也会自动包含新凭据。绝不能在这里补成显式全绑定 —— 那会把
+//     「全部」固化成当时的快照，之后再加的凭据反而进不来。
+//   - 旧绑定非空 → 是白名单，只还原本人；映射不到的丢弃（宁窄不宽）。
+//
+// 映射双路：先按旧 id（同一中心内精确，token 被改写也不丢），再按
+// token_hash（跨库一致的自然键，id 缺失时的兜底）。
+func (s *Store) restoreBindings(snap *credSnapshot, newIDByOld map[int64]int64, newIDByHash map[string]int64) error {
+	for rapiID, oldIDs := range snap.binds {
+		if len(oldIDs) == 0 {
+			continue
+		}
+		seen := make(map[int64]bool, len(oldIDs))
+		var want []int64
+		for _, old := range oldIDs {
+			nid, ok := newIDByOld[old]
+			if !ok {
+				if h := snap.hashByID[old]; h != "" {
+					nid, ok = newIDByHash[h]
+				}
+			}
+			if !ok || seen[nid] {
+				continue
+			}
+			seen[nid] = true
+			want = append(want, nid)
+		}
+		// map 遍历与旧绑定顺序都不保证稳定；排序让 PostgREST 调用可复现。
+		sort.Slice(want, func(a, b int) bool { return want[a] < want[b] })
+
+		// 白名单的成员被全部删掉时，这里没有行可写。schema 无法表达
+		// 「绑定 = 空集」（零行读作「全部凭据」），所以该端点会静默退回
+		// 全池 —— 这是一次真实的权限放宽，必须让它可见。
+		if len(want) == 0 {
+			logger.DefaultConsole().Warn("supabase",
+				"[BIND] whitelist drained by key replacement: endpoint falls back to 'all credentials'",
+				"rapi_id", rapiID, "old_bindings", len(oldIDs))
+			continue
+		}
+
+		for _, cid := range want {
+			row := map[string]any{"rapi_id": rapiID, "credential_id": cid}
+			if err := s.call(http.MethodPost, tblBind, "", row, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// SetPlatformKeys：整平台密钥列表替换。PostgREST 无跨表事务 → 先快照、
+// 再删、再插、最后重建绑定四步（单写者约定下可接受；中途失败重试幂等）。
 func (s *Store) SetPlatformKeys(platformID int64, keys []models.PlatformKey) error {
+	// 必须先快照：DELETE 一旦执行，CASCADE 就把绑定一起带走了。
+	snap, err := s.snapshotCredentials(platformID)
+	if err != nil {
+		return err
+	}
+
 	q := "platform_id=eq." + strconv.FormatInt(platformID, 10)
 	if err := s.call(http.MethodDelete, tblCred, q, nil, nil); err != nil {
 		return err
 	}
+
+	newIDByOld := make(map[int64]int64, len(keys))
+	newIDByHash := make(map[string]int64, len(keys))
 	for i := range keys {
-		row := keyRow(&keys[i])
+		k := &keys[i]
+		oldID := k.ID // 调用方带的是旧中心 id（handler 从 GetPlatformKeys 取的）
+		row := keyRow(k)
 		row["platform_id"] = platformID
-		row["token"] = s.enc(keys[i].Token)
-		if _, err := json.Marshal(row); err != nil {
+		row["token"] = s.enc(k.Token)
+		var out []map[string]any
+		if err := s.call(http.MethodPost, tblCred, "", row, &out); err != nil {
 			return err
 		}
-		if err := s.call(http.MethodPost, tblCred, "", row, nil); err != nil {
-			return err
+		nid := f64ToID(out)
+		if nid == 0 {
+			// 没有回读 id 就无法重建绑定（也无法回填给调用方）。
+			return fmt.Errorf("supabase: credential insert for platform %d returned no id", platformID)
 		}
+		if oldID > 0 {
+			newIDByOld[oldID] = nid
+		}
+		if h := models.TokenHash(k.Token); h != "" {
+			newIDByHash[h] = nid
+		}
+		k.ID = nid // 回填新 id，调用方不必再查一次
+	}
+
+	if err := s.restoreBindings(snap, newIDByOld, newIDByHash); err != nil {
+		return err
 	}
 	s.changed()
 	return nil

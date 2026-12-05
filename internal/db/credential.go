@@ -182,14 +182,46 @@ func syncBindingsTx(tx *sql.Tx, rapiID, platformID int64, keyIDsCSV string) erro
 	return refreshKeyIDsTx(tx, rapiID)
 }
 
-// bindCredentialToPlatformRAPIsTx 把新凭据绑定到归属平台的全部端点
-// （旧"key_ids 空 = 平台全部 key"语义的对偶：新增 key 默认服务全部模型）。
-func bindCredentialToPlatformRAPIsTx(tx *sql.Tx, platformID, credentialID int64) error {
-	_, err := tx.Exec(`
-		INSERT OR IGNORE INTO endpoint_credential (rapi_id, credential_id, enabled)
-		SELECT id, ?, 1 FROM rapi WHERE platform_id = ?
-	`, credentialID, platformID)
-	return err
+// unboundRAPITx 返回「当前一条凭据绑定都没有」的端点 id —— 这些端点从没
+// 被用户指派过 Key 池，新增凭据应当自动纳入（否则它们永远拿不到凭据）。
+//
+// 为什么不用「绑定数 == 平台凭据数」判全池：本地 key_ids 在写入时就被
+// 物化成显式绑定行，因此「用户只点名了平台上唯一那把 Key」与「用户留空
+// 表示全部」在数据上**完全同形**（都是 1 行绑定 / 1 把凭据）。按数量判
+// 全池会让后者把新 Key 静默塞进前者，而面板显示的又是明确的勾选集 ——
+// 扩权发生在用户看不见的地方。判据取「零绑定」，方向是宁窄不宽：多勾
+// 一把是用户可见的一次操作，静默扩权则可能长期无人察觉。
+func unboundRAPITx(tx *sql.Tx, platformID int64) ([]int64, error) {
+	rows, err := tx.Query(`
+		SELECT r.id FROM rapi r
+		WHERE r.platform_id = ?
+		  AND NOT EXISTS (SELECT 1 FROM endpoint_credential ec WHERE ec.rapi_id = r.id)
+		ORDER BY r.id ASC
+	`, platformID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// bindCredentialToRAPIsTx 把一把新凭据绑定到指定端点集合。
+func bindCredentialToRAPIsTx(tx *sql.Tx, rapiIDs []int64, credentialID int64) error {
+	for _, rid := range rapiIDs {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO endpoint_credential
+			(rapi_id, credential_id, enabled) VALUES (?, ?, 1)`, rid, credentialID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // derivedKeyIDs 读回某 rapi 的 key_ids 派生列当前值（写入路径提交后回显用）。
@@ -287,8 +319,9 @@ func (db *DB) EnsureDynamicPlatformKey(platformID int64) (int64, error) {
 }
 
 // SetPlatformKeys replaces all credentials of a platform with the provided list.
-// 新增（id=0）插入并绑定平台全部端点；保留行更新；消失的 id 删除（绑定/封锁
-// 随 FK 级联）。rapi.key_ids 是派生列，提交前整体重建，无需逐行换算。
+// 新增（id=0）插入并只并入零绑定端点（见 unboundRAPITx）；保留行更新；
+// 消失的 id 删除（绑定/封锁随 FK 级联）。rapi.key_ids 是派生列，提交前整体
+// 重建，无需逐行换算。
 func (db *DB) SetPlatformKeys(platformID int64, keys []models.PlatformKey) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -318,6 +351,12 @@ func (db *DB) SetPlatformKeys(platformID int64, keys []models.PlatformKey) error
 	}
 
 	keep := map[int64]bool{}
+	// 必须在插入任何新凭据之前算：新行一旦落库，原本「零绑定」的端点会
+	// 因为拿到第一把而失去这个身份，后续凭据就漏掉了。
+	unbound, err := unboundRAPITx(tx, platformID)
+	if err != nil {
+		return err
+	}
 	for i := range keys {
 		k := &keys[i]
 		enc, err := crypto.Encrypt(k.Token)
@@ -346,7 +385,8 @@ func (db *DB) SetPlatformKeys(platformID int64, keys []models.PlatformKey) error
 			}
 			newID, _ := res.LastInsertId()
 			keep[newID] = true
-			if err := bindCredentialToPlatformRAPIsTx(tx, platformID, newID); err != nil {
+			// 新凭据只并入原本零绑定的端点；已有绑定的端点保持原样。
+			if err := bindCredentialToRAPIsTx(tx, unbound, newID); err != nil {
 				return err
 			}
 		}
@@ -366,8 +406,9 @@ func (db *DB) SetPlatformKeys(platformID int64, keys []models.PlatformKey) error
 	return tx.Commit()
 }
 
-// AddPlatformKey appends a credential to a platform and binds it to all of the
-// platform's endpoints（新 key 默认服务全部模型，与原"空 key_ids"语义一致）。
+// AddPlatformKey appends a credential to a platform. 新 key 只并入**一条绑定
+// 都没有**的端点；已有绑定的端点（白名单，或已被前几把 Key 覆盖）保持不变
+// —— 见 unboundRAPITx 的理由说明。
 // 成功后回填 k.ID 与 k.KeyIndex（KeyIndex 为展示序号 = 当前行数）。
 func (db *DB) AddPlatformKey(k *models.PlatformKey) error {
 	db.mu.Lock()
@@ -384,6 +425,13 @@ func (db *DB) AddPlatformKey(k *models.PlatformKey) error {
 	}
 	defer tx.Rollback()
 
+	// 必须在 INSERT 之前算：新行一旦落库，原本零绑定的端点就拿到了绑定，
+	// 这个身份随之消失。
+	unbound, err := unboundRAPITx(tx, k.PlatformID)
+	if err != nil {
+		return err
+	}
+
 	res, err := tx.Exec(`
 		INSERT INTO credential (platform_id, token, token_hash, label, enabled,
 			expires_at, is_free, sort_order)
@@ -397,7 +445,7 @@ func (db *DB) AddPlatformKey(k *models.PlatformKey) error {
 	if err != nil {
 		return err
 	}
-	if err := bindCredentialToPlatformRAPIsTx(tx, k.PlatformID, id); err != nil {
+	if err := bindCredentialToRAPIsTx(tx, unbound, id); err != nil {
 		return err
 	}
 	if err := refreshKeyIDsForPlatformTx(tx, k.PlatformID); err != nil {

@@ -139,6 +139,17 @@ CGO_ENABLED=0 go build -o /tmp/gateway ./cmd/gateway
 - **判定只采信"服务该模型的 Key"**（`rapi.key_ids` 白名单，空=全部）：
   模型只绑 Key A 时，Key B 目录里有它不代表 A 还能服务；不过滤会让这类端点
   **永远失效不掉**（网关只会拿 A 去请求）。
+- **新增 Key 只并入「零绑定」端点，绝不并入已有绑定**（`unboundRAPITx`）。
+  本地 `key_ids` 在写入时就被物化成 `endpoint_credential` 行，所以"用户只勾了
+  平台唯一那把 Key"与"留空=全部"在数据上完全同形（1 行 / 1 把）。按"绑定数
+  等于凭据数"判全池会静默扩权——面板显示的是明确勾选集，扩权却发生在用户看不见
+  的地方。宁窄不宽：多勾一把是可见的一次操作。中心侧对应规则：`AddPlatformKey`
+  不写绑定（零行 = 全部，自动覆盖未设白名单的端点，与本地同结果）。
+- **中心 `SetPlatformKeys` 必须先快照再删**：DELETE 平台全部 credential 会经
+  `ON DELETE CASCADE` 带走 `endpoint_credential`，而插入不带 id → 中心重新分配
+  id。不重建绑定 = 每保存一次 Key 列表就把所有端点退回"全部凭据"。重建只还原
+  原本非空的绑定（按旧 id，再按 `token_hash` 兜底）；成员被删光的白名单写不出
+  零行，只能退回全池，日志有 `[BIND] whitelist drained` 告警。
 - **写 available 必须同步内存态**：失效后调 `proxyGateway.InvalidateRAPI(localID)`
   （请求持有的 rapis 快照可能是旧行，只改 DB 挡不住它），恢复后调 `RevalidateRAPI`
   （否则实体停在 Invalidated，DB 已是 available=1 也照样被 `PickAvailable` 跳过）。
