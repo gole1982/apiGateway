@@ -1927,11 +1927,36 @@
         .pg-advanced-body .checkbox-container { margin: 0; font-size: var(--fs-xs); }
         .pg-picker {
             position: absolute; bottom: 100%; left: 0; z-index: 30;
-            display: flex; align-items: stretch; margin-bottom: 6px;
+            display: flex; flex-direction: column;
+            width: 540px; max-width: 92vw;
+            margin-bottom: 6px;
             background: var(--bg-solid); border: 1px solid var(--border-glow-hover);
-            border-radius: 10px; overflow: hidden;
+            border-radius: 12px; overflow: hidden;
+            box-shadow: 0 22px 50px -22px rgba(0, 0, 0, 0.95);
         }
-        .pg-picker-col { width: 176px; border-right: 1px solid rgba(255,255,255,0.07); display: flex; flex-direction: column; }
+        .pg-picker-head {
+            display: flex; align-items: center; gap: 6px;
+            padding: 8px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+        }
+        .pg-picker-search {
+            flex: 1; min-width: 180px; height: 28px; padding: 0 10px;
+            background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 7px; color: var(--text-primary);
+            font-family: var(--font-sans); font-size: var(--fs-sm); outline: none;
+        }
+        .pg-picker-search:focus { border-color: rgba(56, 189, 248, 0.5); }
+        .pg-picker-x {
+            flex: 0 0 26px; width: 26px; height: 26px; padding: 0;
+            border: none; border-radius: 6px; background: transparent;
+            color: var(--text-muted); font-size: 12px; line-height: 1; cursor: pointer;
+        }
+        .pg-picker-x:hover { background: rgba(255, 255, 255, 0.08); color: var(--text-primary); }
+        .pg-picker-cols { display: flex; align-items: stretch; }
+        .pg-picker-flat { max-height: 248px; overflow-y: auto; }
+        .pg-picker-hit { display: flex; align-items: baseline; gap: 8px; }
+        .pg-picker-hit-title { font-size: var(--fs-sm); color: var(--text-primary); }
+        .pg-picker-hit-sub { font-size: var(--fs-caption); color: var(--text-muted); margin-left: auto; padding-left: 8px; }
+        .pg-picker-col { flex: 1 1 0; min-width: 150px; border-right: 1px solid rgba(255,255,255,0.07); display: flex; flex-direction: column; }
         .pg-picker-col:last-child { border-right: none; }
         .pg-picker-title { padding: 6px 10px; font-size: var(--fs-xs); color: var(--text-muted); border-bottom: 1px solid rgba(255,255,255,0.07); }
         .pg-picker-list { height: 160px; overflow-y: auto; }
@@ -3479,47 +3504,71 @@
                     </div>
 
                     <div class="pg-composer-wrap">
-                        <!-- 逐级向右展开：平台 → 该平台的 Key → 模型或接口，每列固定 5 行滚轮 -->
-                        <div v-if="playground.pickerOpen" class="pg-picker">
-                            <div class="pg-picker-col">
-                                <div class="pg-picker-title">① 平台</div>
-                                <div class="pg-picker-list">
-                                    <div v-for="p in platforms" :key="'pkp-'+p.id" class="pg-picker-item"
-                                         :class="{ active: String(p.id) === String(playground.platformId) }"
-                                         @click="pgPickPlatform(p)">{{ p.name }}</div>
-                                    <div v-if="!platforms.length" class="pg-picker-empty">暂无平台</div>
-                                </div>
+                        <!-- 目标选择：默认按当前选择展开到对应列，不必每次从平台重来；
+                             顶部搜索框可跨平台直选模型 / 接口。 -->
+                        <div v-if="playground.pickerOpen" class="pg-picker"
+                             :style="{ width: playground.targetKind === 'lapi' ? '340px' : '540px' }">
+                            <div class="pg-picker-head">
+                                <input class="pg-picker-search" v-model="playground.pickerQuery" spellcheck="false"
+                                       @keydown.esc.prevent="playground.pickerOpen = false"
+                                       :placeholder="playground.targetKind === 'rapi' ? '搜模型 / 平台，跨平台直选…' : '搜接口…'">
+                                <button type="button" class="pg-picker-x" title="关闭" @click="playground.pickerOpen = false">✕</button>
                             </div>
-                            <div v-if="playground.pickStep >= 2" class="pg-picker-col">
-                                <div class="pg-picker-title">② Key</div>
-                                <div class="pg-picker-list">
-                                    <div class="pg-picker-item" :class="{ active: playground.keyId === 0 }" @click="pgPickKey(null)">平台 Token</div>
-                                    <div v-for="k in pgKeys" :key="'pkk-'+k.id" class="pg-picker-item"
-                                         :class="{ active: k.id === playground.keyId }" @click="pgPickKey(k)">#{{ k.key_index }}<span v-if="k.label"> · {{ k.label }}</span></div>
-                                    <div v-if="!pgKeys.length" class="pg-picker-empty">该平台无 Key</div>
+
+                            <!-- 搜索结果：扁平列表，点一下直接落地 -->
+                            <div v-if="playground.pickerQuery.trim()" class="pg-picker-flat">
+                                <div v-for="hit in pgPickerHits" :key="hit.key" class="pg-picker-item pg-picker-hit"
+                                     @click="pgPickHit(hit)">
+                                    <span class="pg-picker-hit-title">{{ hit.title }}</span>
+                                    <span class="pg-picker-hit-sub">{{ hit.sub }}</span>
                                 </div>
+                                <div v-if="!pgPickerHits.length" class="pg-picker-empty">没有匹配项</div>
                             </div>
-                            <div v-if="playground.pickStep >= 3" class="pg-picker-col">
-                                <div class="pg-picker-title">③ {{ playground.targetKind === 'rapi' ? '模型' : '接口' }}</div>
-                                <div class="pg-picker-list">
-                                    <template v-if="playground.targetKind === 'rapi'">
-                                        <div v-for="rp in pgRapis" :key="'pkr-'+rp.id" class="pg-picker-item"
-                                             :class="{ active: String(rp.id) === String(playground.rapiId) }"
-                                             @click="pgPickRapi(rp)">{{ rapiDisplayName(rp) }}<span v-if="rp.model && rp.model !== rapiDisplayName(rp)"> · {{ rp.model }}</span></div>
-                                        <div v-if="!pgRapis.length" class="pg-picker-empty">该平台无模型</div>
-                                    </template>
-                                    <template v-else>
-                                        <div v-for="l in lapis" :key="'pkl-'+l.id" class="pg-picker-item"
-                                             :class="{ active: l.alias === playground.lapiAlias }"
-                                             @click="pgPickLapi(l)">{{ l.alias }}</div>
-                                        <div v-if="!lapis.length" class="pg-picker-empty">暂无接口</div>
-                                    </template>
+
+                            <!-- 级联三列：接口模式与平台无关，直接给接口列 -->
+                            <div v-else class="pg-picker-cols">
+                                <template v-if="playground.targetKind === 'rapi'">
+                                    <div class="pg-picker-col">
+                                        <div class="pg-picker-title">① 平台</div>
+                                        <div class="pg-picker-list" ref="pgPlatformListEl">
+                                            <div v-for="p in platforms" :key="'pkp-'+p.id" class="pg-picker-item"
+                                                 :class="{ active: String(p.id) === String(playground.platformId) }"
+                                                 @click="pgPickPlatform(p)">{{ p.name }}</div>
+                                            <div v-if="!platforms.length" class="pg-picker-empty">暂无平台</div>
+                                        </div>
+                                    </div>
+                                    <div v-if="playground.pickStep >= 2" class="pg-picker-col">
+                                        <div class="pg-picker-title">② Key</div>
+                                        <div class="pg-picker-list">
+                                            <div class="pg-picker-item" :class="{ active: playground.keyId === 0 }" @click="pgPickKey(null)">平台 Token</div>
+                                            <div v-for="k in pgKeys" :key="'pkk-'+k.id" class="pg-picker-item"
+                                                 :class="{ active: k.id === playground.keyId }" @click="pgPickKey(k)">#{{ k.key_index }}<span v-if="k.label"> · {{ k.label }}</span></div>
+                                            <div v-if="!pgKeys.length" class="pg-picker-empty">该平台无 Key</div>
+                                        </div>
+                                    </div>
+                                </template>
+                                <div v-if="playground.pickStep >= 3" class="pg-picker-col">
+                                    <div class="pg-picker-title">{{ playground.targetKind === 'rapi' ? '③ 模型' : '接口' }}</div>
+                                    <div class="pg-picker-list">
+                                        <template v-if="playground.targetKind === 'rapi'">
+                                            <div v-for="rp in pgRapis" :key="'pkr-'+rp.id" class="pg-picker-item"
+                                                 :class="{ active: String(rp.id) === String(playground.rapiId) }"
+                                                 @click="pgPickRapi(rp)">{{ rapiDisplayName(rp) }}<span v-if="rp.model && rp.model !== rapiDisplayName(rp)"> · {{ rp.model }}</span></div>
+                                            <div v-if="!pgRapis.length" class="pg-picker-empty">该平台无模型</div>
+                                        </template>
+                                        <template v-else>
+                                            <div v-for="l in lapis" :key="'pkl-'+l.id" class="pg-picker-item"
+                                                 :class="{ active: l.alias === playground.lapiAlias }"
+                                                 @click="pgPickLapi(l)">{{ l.alias }}</div>
+                                            <div v-if="!lapis.length" class="pg-picker-empty">暂无接口</div>
+                                        </template>
+                                    </div>
                                 </div>
                             </div>
                         </div>
                         <div class="pg-composer">
                             <div class="pg-composer-bar">
-                                <button class="pg-target-btn" @click="pgTogglePicker" title="逐级选择：平台 → Key → 模型或接口">🎯 {{ pgTargetSummary }} ▾</button>
+                                <button class="pg-target-btn" @click="pgTogglePicker" title="按当前选择展开；也可直接搜索模型 / 接口">🎯 {{ pgTargetSummary }} ▾</button>
                                 <span class="toolbar__hint toolbar__end">{{ playground.targetKind === 'rapi' ? '直测上游 · 平台 + Key + 模型配对' : '本地网关 · 接口路由链' }}</span>
                             </div>
                             <div class="pg-composer-main">
@@ -5020,6 +5069,7 @@
                     targetKind: 'rapi',    // rapi=直测上游 | lapi=走本地网关
                     pickerOpen: false,     // 级联选择浮层
                     pickStep: 1,           // 1 平台 / 2 Key / 3 目标
+                    pickerQuery: '',       // 搜索框：非空时走扁平直选，不走级联
                     keyPicked: false,
                     responseNote: '',      // 当前展示方式的说明
                     sentMode: 'chat',      // 发送那一刻的编辑器模式
@@ -7289,9 +7339,28 @@
                     }
                     return parts.length > 1 ? parts.join(' / ') : kind + ' · 未选目标';
                 });
+                // 打开浮层时按「当前已选到哪一步」决定展开几列。
+                // 原来每次都把 pickStep 重置成 1，等于逼用户每次换模型都从平台列
+                // 重新点一遍——这是这次要修的核心痛点。
+                const pgPickerStep = () => {
+                    if (playground.targetKind === 'lapi') return 3;   // 接口与平台无关，直接展开
+                    return playground.platformId ? 3 : 1;
+                };
+                const pgPlatformListEl = ref(null);
+                const pgScrollPickerToActive = () => {
+                    nextTick(() => {
+                        const el = pgPlatformListEl.value;
+                        if (!el || !el.querySelector) return;
+                        const active = el.querySelector('.pg-picker-item.active');
+                        if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+                    });
+                };
                 const pgTogglePicker = () => {
                     playground.pickerOpen = !playground.pickerOpen;
-                    playground.pickStep = 1;
+                    if (!playground.pickerOpen) return;
+                    playground.pickerQuery = '';
+                    playground.pickStep = pgPickerStep();
+                    pgScrollPickerToActive();
                 };
                 const pgSetTargetKind = (kind) => {
                     playground.targetKind = kind;
@@ -7301,7 +7370,8 @@
                     playground.rapiId = '';
                     playground.lapiAlias = '';
                     playground.keyPicked = false;
-                    playground.pickStep = 1;
+                    playground.pickerQuery = '';
+                    playground.pickStep = pgPickerStep();
                     playground.pickerOpen = true;
                 };
                 const pgPickPlatform = (p) => {
@@ -7315,12 +7385,73 @@
                 };
                 const pgPickRapi = (rp) => {
                     playground.rapiId = String(rp.id);
-                    playground.pickStep = 1;
+                    playground.pickerQuery = '';
+                    playground.pickStep = pgPickerStep();
                     playground.pickerOpen = false;
                 };
                 const pgPickLapi = (l) => {
                     playground.lapiAlias = l.alias;
-                    playground.pickStep = 1;
+                    playground.pickerQuery = '';
+                    playground.pickStep = pgPickerStep();
+                    playground.pickerOpen = false;
+                };
+
+                // 跨平台直选：搜索框非空时把匹配的模型/接口摊平列出来，
+                // 点一条就把平台、Key、模型一次性落到位，跳过级联点击。
+                const pgPickerHits = computed(() => {
+                    const q = (playground.pickerQuery || '').trim().toLowerCase();
+                    if (!q) return [];
+                    const out = [];
+                    if (playground.targetKind === 'lapi') {
+                        for (const l of lapis.value) {
+                            const hay = `${l.alias || ''} ${l.notes || ''}`.toLowerCase();
+                            if (!hay.includes(q)) continue;
+                            out.push({ key: 'l' + l.id, kind: 'lapi', lapi: l, title: l.alias, sub: l.notes || '接口' });
+                            if (out.length >= 80) break;
+                        }
+                        return out;
+                    }
+                    for (const rp of rapis.value) {
+                        const p = platforms.value.find(x => String(x.id) === String(rp.platform_id));
+                        const name = rapiDisplayName(rp);
+                        const hay = `${name} ${rp.model || ''} ${rp.alias || ''} ${p ? p.name : ''}`.toLowerCase();
+                        if (!hay.includes(q)) continue;
+                        out.push({
+                            key: 'r' + rp.id,
+                            kind: 'rapi',
+                            rapi: rp,
+                            platform: p,
+                            title: name,
+                            // title 已经是显示名，model 与它相同就别再重复一遍。
+                            sub: [p ? p.name : '未知平台', rp.model !== name ? rp.model : '']
+                                .filter(Boolean).join(' · '),
+                        });
+                        if (out.length >= 80) break;
+                    }
+                    return out;
+                });
+                const pgPickHit = (hit) => {
+                    if (!hit) return;
+                    if (hit.kind === 'lapi') {
+                        playground.lapiAlias = hit.lapi.alias;
+                        playground.pickerQuery = '';
+                        playground.pickStep = pgPickerStep();
+                        playground.pickerOpen = false;
+                        return;
+                    }
+                    const pid = String(hit.rapi.platform_id);
+                    playground.platformId = pid;
+                    // 改 platformId 会触发 watch 把 Key/模型重置成该平台第一个，
+                    // 等它跑完再盖回搜索选中的那一条。
+                    nextTick(() => {
+                        const keys = keysList.value.filter(k => String(k.platform_id) === pid);
+                        const firstOk = keys.find(k => keyHealth(k) === 'healthy');
+                        playground.keyId = firstOk ? firstOk.id : (keys[0] ? keys[0].id : 0);
+                        playground.keyPicked = true;
+                        playground.rapiId = String(hit.rapi.id);
+                    });
+                    playground.pickerQuery = '';
+                    playground.pickStep = pgPickerStep();
                     playground.pickerOpen = false;
                 };
 
@@ -8255,6 +8386,7 @@
                     // Playground
                     playground, pgKeys, pgRapis, pgSwitchMode, pgSend, pgSendChat, pgClearChat, testResendRequest,
                     pgTargetSummary, pgTogglePicker, pgSetTargetKind, pgPickPlatform, pgPickKey, pgPickRapi, pgPickLapi,
+                    pgPickerHits, pgPickHit, pgPlatformListEl,
                     pgStreamEl, pgHasReply, pgReplyHtml, pgEmptyReplyNote,
                     pgRoleGlyph, pgAutoGrow, pgCopyReply, pgOnStreamClick, pgOnStreamScroll,
                     removeToast
