@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -1788,8 +1789,13 @@ func (db *DB) FindLAPIByModelIdentity(vendor, series, version, suffix string) (*
 		WHERE COALESCE(vendor,'') = ? AND COALESCE(series,'') = ? AND COALESCE(version,'') = ? AND COALESCE(suffix,'') = ?
 		LIMIT 1
 	`, vendor, series, version, suffix).Scan(&u.ID, &u.Alias, &notes, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 「没匹配到」是正常结果，不是错误：调用方（auto-map）要靠 nil 判断
+		// 该新建接口还是复用。返回 ErrNoRows 会让它把每次未命中都当成故障。
+		return nil, nil
+	}
 	if err != nil {
-		return nil, err // sql.ErrNoRows if not found
+		return nil, err
 	}
 
 	u.Enabled = enabled == 1

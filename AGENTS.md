@@ -187,5 +187,18 @@ CGO_ENABLED=0 go build -o /tmp/gateway ./cmd/gateway
   （典型场景：推理模型 + 小 max_tokens，正文没开始就被 `finish_reason=length` 截断）。
 - **`testRapiInPlayground` 的 maxTokens 不能写死小值**：曾固定 16，对推理模型（如
   DeepSeek-V4.1-Flash）等于把配额全给 `reasoning_content`，正文一个字都出不来。现为 512。
+- **模型→接口自动映射统一走 `syncRAPILAPIMapping`**：两个时间点调用——模型新增
+  （单条 `POST /api/rapis` 与 `POST /api/rapis/batch`）后、模型属性编辑（`PUT /api/rapis`）后。
+  不要只改 DB 身份字段，否则同一个模型会同时残留在旧接口路由链里。
+- **身份只在四段全空时才从模型名解析**：`models.SplitModelName` 用 `/` 切 vendor，
+  余下按 `-` 切；第一段恒为 series，后面第一个像版本号（`4.1`/`v4.1`/`5`/`20240601`）
+  的段作 version，其余并成 suffix；找不到版本段就整段留 series（保守，别把
+  `qwen3.5-max` 拆出假版本）。用户手工填过的身份优先，模型名绝不覆盖。
+- **自动挂载按四段身份找已有 LAPI，找到就加入路由链形成故障转移；找不到才新建**。
+  新建 alias 走 `ComputeModelName`；若同 alias 接口已存在但没身份，复用并回填身份。
+- **旧接口只在变空时才删**：`detachRAPIFromOtherLAPIs` 把模型从其他接口摘掉，
+  仅当该接口路由链已空才 `DeleteLAPI`，仍有别的模型的接口必须保留。
+- **`FindLAPIByModelIdentity` 查不到要返回 `(nil, nil)`**：`sql.ErrNoRows` 是正常结果，
+  不是错误。曾把它当错误，自动映射全部提前 return，批量导入 6 个模型一个接口都没建。
 
 

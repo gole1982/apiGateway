@@ -960,7 +960,7 @@ func createWebHandler() http.Handler {
 			logger.DefaultConsole().Info("service", "[API] CreateRAPI success",
 				"id", rapi.ID, "alias", rapi.Alias, "model", rapi.Model, "platform_id", rapi.PlatformID)
 			// Auto-map: if model identity matches a LAPI, add to its routing chain
-			autoMapRAPItoLAPI(&rapi)
+			syncRAPILAPIMapping(&rapi)
 			w.Write([]byte(`{"success":true}`))
 
 		case http.MethodPut:
@@ -998,6 +998,8 @@ func createWebHandler() http.Handler {
 				writeJSONError(w, 500, err)
 				return
 			}
+			// 身份字段可能刚被改过：按新四段重新挂接口，旧接口该摘的摘。
+			syncRAPILAPIMapping(&rapi)
 			if wasUnavailable {
 				// 重探测放后台：上游探测（多格式 × 多候选 URL，超时可达数十秒）
 				// 不能挡住保存响应，否则纯改名也要等很久。用独立 context，
@@ -2085,7 +2087,7 @@ func createWebHandler() http.Handler {
 				logger.DefaultConsole().Error("service", "[BATCH] create RAPI failed",
 					"model", modelName, "error", err.Error())
 			} else {
-				autoMapRAPItoLAPI(&rapi)
+				syncRAPILAPIMapping(&rapi)
 				created = append(created, map[string]interface{}{
 					"id":     rapi.ID,
 					"alias":  rapi.Alias,
@@ -3155,49 +3157,160 @@ func deriveRAPIAlias(rapi *models.RAPI) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
-// autoMapRAPItoLAPI checks if a newly created RAPI's naming identity
-// (vendor, series, version, suffix) matches an existing LAPI. If so, the RAPI
-// is automatically appended to that LAPI's routing chain.
-// Fallback: when identity fields are all empty (e.g. batch-created RAPIs), match by alias.
-func autoMapRAPItoLAPI(rapi *models.RAPI) {
-	var lapi *models.LAPI
-	var err error
+// syncRAPILAPIMapping 重建模型与接口的挂载关系：按四段身份（vendor /
+// series / version / suffix）找到目标接口，没有就新建一个，再把这个模型
+// 从其余接口里摘掉。
+//
+// 两个时间节点都会调它：
+//   - 模型新增（单条 POST 与批量导入）后
+//   - 模型属性编辑（PUT）后 —— 身份变了就要换接口，旧接口该摘的摘、
+//     该删的删，否则同一个模型会同时挂在两个接口上，路由链互相污染。
+func syncRAPILAPIMapping(rapi *models.RAPI) {
+	if rapi == nil || rapi.ID == 0 {
+		return
+	}
+	target := ensureRAPILAPI(rapi)
+	detachRAPIFromOtherLAPIs(rapi.ID, target)
+}
 
+// ensureRAPILAPI 让模型落到某个接口上：身份匹配已有接口就加入其路由链，
+// 匹配不到就按身份新建接口。返回最终挂载的接口 ID（0 = 身份为空，不参与）。
+//
+// 身份字段全空时先从模型名解析补齐。批量导入路径从来没填过这四个字段，
+// 旧实现只能靠 alias 撞运气匹配，绝大多数模型根本挂不上。
+func ensureRAPILAPI(rapi *models.RAPI) int64 {
+	// 只在四段全空时自动解析：用户手工填过的身份优先，不能被模型名覆盖。
 	if rapi.Vendor == "" && rapi.Series == "" && rapi.Version == "" && rapi.Suffix == "" {
-		// No identity fields — fall back to alias matching.
-		if rapi.Alias == "" {
-			return
+		vendor, series, version, suffix := models.SplitModelName(rapi.Model)
+		if vendor == "" && series == "" {
+			return 0
 		}
-		lapi, err = store.A().GetLAPIByAlias(rapi.Alias)
-		if err != nil || lapi == nil {
-			return
-		}
-	} else {
-		lapi, err = store.A().FindLAPIByModelIdentity(rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix)
-		if err != nil || lapi == nil {
-			return // No matching LAPI
+		rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix = vendor, series, version, suffix
+		if err := store.A().UpdateRAPI(rapi); err != nil {
+			logger.DefaultConsole().Error("service", "[AUTO-MAP] persist derived identity failed",
+				"rapi_id", rapi.ID, "model", rapi.Model, "error", err.Error())
 		}
 	}
-	// Get current routing chain and check for duplicates
+
+	lapi, err := store.A().FindLAPIByModelIdentity(rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix)
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] find lapi failed",
+			"rapi_id", rapi.ID, "error", err.Error())
+		return 0
+	}
+	if lapi == nil {
+		lapi = createLAPIForIdentity(rapi)
+		if lapi == nil {
+			return 0
+		}
+	}
+
 	existing, err := store.A().GetLAPIRAPIMapping(lapi.ID)
 	if err != nil {
-		return
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] read lapi chain failed",
+			"lapi_id", lapi.ID, "error", err.Error())
+		return lapi.ID
 	}
 	for _, id := range existing {
 		if id == rapi.ID {
-			return // Already in the chain
+			return lapi.ID // 已在链上
 		}
 	}
-	// Append to the end of the chain
-	existing = append(existing, rapi.ID)
-	if err := store.A().SetLAPIRAPIOrder(lapi.ID, existing); err != nil {
-		logger.DefaultConsole().Error("service", "[AUTO-MAP] failed to add rapi to lapi",
+	if err := store.A().SetLAPIRAPIOrder(lapi.ID, append(existing, rapi.ID)); err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] attach rapi failed",
 			"rapi_id", rapi.ID, "lapi", lapi.Alias, "error", err.Error())
-		return
+		return lapi.ID
 	}
-	logger.DefaultConsole().Info("service", "[AUTO-MAP] rapi auto-added to lapi",
+	logger.DefaultConsole().Info("service", "[AUTO-MAP] rapi attached to lapi",
 		"rapi", rapi.Alias, "vendor", rapi.Vendor, "series", rapi.Series,
 		"version", rapi.Version, "suffix", rapi.Suffix, "lapi", lapi.Alias)
+	return lapi.ID
+}
+
+// createLAPIForIdentity 按模型身份新建接口。同名 alias 已存在时直接复用
+// （用户可能手工建过同名接口，但四段没填，补上身份即可）。
+func createLAPIForIdentity(rapi *models.RAPI) *models.LAPI {
+	display := models.ComputeModelName(rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix, rapi.Notes, rapi.Model)
+	alias := strings.ToLower(strings.TrimSpace(display))
+	if alias == "" {
+		return nil
+	}
+	if prev, err := store.A().GetLAPIByAlias(alias); err == nil && prev != nil {
+		prev.Vendor, prev.Series, prev.Version, prev.Suffix = rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix
+		if err := store.A().UpdateLAPI(prev); err != nil {
+			logger.DefaultConsole().Error("service", "[AUTO-MAP] backfill lapi identity failed",
+				"lapi", prev.Alias, "error", err.Error())
+		}
+		return prev
+	}
+
+	lapi := &models.LAPI{
+		Alias:   alias,
+		Notes:   display,
+		Vendor:  rapi.Vendor,
+		Series:  rapi.Series,
+		Version: rapi.Version,
+		Suffix:  rapi.Suffix,
+		Enabled: true,
+	}
+	if err := store.A().CreateLAPI(lapi); err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] create lapi failed",
+			"alias", alias, "error", err.Error())
+		return nil
+	}
+	logger.DefaultConsole().Info("service", "[AUTO-MAP] lapi auto-created",
+		"lapi", lapi.Alias, "vendor", rapi.Vendor, "series", rapi.Series,
+		"version", rapi.Version, "suffix", rapi.Suffix)
+	return lapi
+}
+
+// detachRAPIFromOtherLAPIs 把模型从除 keepLAPIID 之外的所有接口里摘掉。
+// 接口因此变空时一并删除 —— 身份改过之后留下的空壳接口没有意义，
+// 而且会让面板的接口列表越来越长。
+func detachRAPIFromOtherLAPIs(rapiID, keepLAPIID int64) {
+	lapis, err := store.A().GetLAPIs()
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] list lapis failed", "error", err.Error())
+		return
+	}
+	for i := range lapis {
+		if lapis[i].ID == keepLAPIID {
+			continue
+		}
+		ids, err := store.A().GetLAPIRAPIMapping(lapis[i].ID)
+		if err != nil {
+			continue
+		}
+		kept := make([]int64, 0, len(ids))
+		removed := false
+		for _, id := range ids {
+			if id == rapiID {
+				removed = true
+				continue
+			}
+			kept = append(kept, id)
+		}
+		if !removed {
+			continue
+		}
+		if len(kept) == 0 {
+			if err := store.A().DeleteLAPI(lapis[i].ID); err != nil {
+				logger.DefaultConsole().Error("service", "[AUTO-MAP] delete empty lapi failed",
+					"lapi", lapis[i].Alias, "error", err.Error())
+			} else {
+				logger.DefaultConsole().Info("service", "[AUTO-MAP] empty lapi removed",
+					"lapi", lapis[i].Alias, "rapi_id", rapiID)
+			}
+			continue
+		}
+		if err := store.A().SetLAPIRAPIOrder(lapis[i].ID, kept); err != nil {
+			logger.DefaultConsole().Error("service", "[AUTO-MAP] detach rapi failed",
+				"rapi_id", rapiID, "lapi", lapis[i].Alias, "error", err.Error())
+			continue
+		}
+		logger.DefaultConsole().Info("service", "[AUTO-MAP] rapi detached from lapi",
+			"rapi_id", rapiID, "lapi", lapis[i].Alias)
+	}
 }
 
 func writeJSONError(w http.ResponseWriter, status int, err error) {

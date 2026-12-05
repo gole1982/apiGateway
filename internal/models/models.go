@@ -317,6 +317,78 @@ func ComputeModelName(vendor, series, version, suffix, notes, fallback string) s
 	return fallback
 }
 
+// SplitModelName is the inverse of ComputeModelName: it derives the four
+// naming components from an upstream model string using "/" and "-" as the
+// separators.
+//
+// Rules:
+//   - vendor is the part before the first "/" (aggregators sometimes nest a
+//     second path segment; only the first one is the vendor).
+//   - the remaining body is split on "-"; the first segment is always series,
+//     and the first later segment that looks like a version (starts with a
+//     digit, optionally behind a "v") becomes version, everything after it is
+//     suffix.
+//   - when no segment looks like a version the whole body stays series. Being
+//     conservative beats splitting "qwen3.5-max" into a bogus version.
+//
+// Examples:
+//
+//	deepseek-ai/DeepSeek-V4.1-Flash-1017 -> deepseek-ai | DeepSeek | V4.1 | Flash-1017
+//	claude-sonnet-4.6                    -> ""          | claude-sonnet | 4.6 | ""
+//	gpt-5.2-mini                         -> ""          | gpt    | 5.2  | mini
+//	o4-high                              -> ""          | o4-high | ""  | ""
+func SplitModelName(name string) (vendor, series, version, suffix string) {
+	raw := strings.TrimSpace(name)
+	if raw == "" {
+		return "", "", "", ""
+	}
+	body := raw
+	if i := strings.Index(raw, "/"); i > 0 && i < len(raw)-1 {
+		vendor = strings.TrimSpace(raw[:i])
+		body = strings.TrimSpace(raw[i+1:])
+	} else if i == 0 {
+		// 形如 "/gpt-5"：没有厂商段，整串当 body。
+		body = strings.TrimSpace(raw[1:])
+	}
+	if body == "" {
+		return vendor, "", "", ""
+	}
+
+	parts := strings.Split(body, "-")
+	vi := -1
+	for i := 1; i < len(parts); i++ {
+		if looksLikeVersion(parts[i]) {
+			vi = i
+			break
+		}
+	}
+	if vi < 0 {
+		return vendor, body, "", ""
+	}
+	series = strings.Join(parts[:vi], "-")
+	version = parts[vi]
+	if vi+1 < len(parts) {
+		suffix = strings.Join(parts[vi+1:], "-")
+	}
+	return vendor, series, version, suffix
+}
+
+// looksLikeVersion reports whether s reads as a version token: an optional
+// "v"/"V" prefix followed by a digit ("4.1", "v4.1", "5", "20240601").
+func looksLikeVersion(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if s[0] == 'v' || s[0] == 'V' {
+		s = s[1:]
+	}
+	if s == "" {
+		return false
+	}
+	return s[0] >= '0' && s[0] <= '9'
+}
+
 func joinDash(parts []string) string {
 	out := ""
 	for i, p := range parts {
