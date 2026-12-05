@@ -2051,34 +2051,41 @@ func (db *DB) RecordRequest(rapiID, lapiID int64, statusCode int, latencyMs int,
 // still appear) select the identical column list in the identical order, so the
 // scan-and-shape half is shared rather than kept in sync by hand.
 //
+// 「未调用过的端点」是后者的正常输入，不是异常：LEFT JOIN 下 metrics 侧
+// 全为 NULL。SQL 已用 COALESCE 归一（id 取 r.id，时间取空串），这里再按
+// sql.Null* 扫描一层——只靠 SQL 的话，日后有人改动查询就会重新引入
+// "converting NULL to int64 is unsupported" 而整段明细直接扫不出来。
+//
 // Callers own the rows lifetime: they defer rows.Close() before calling this.
 func scanRAPIStats(rows *sql.Rows) ([]RAPIStat, error) {
 	stats := make([]RAPIStat, 0)
 	for rows.Next() {
 		var s RAPIStat
-		var totalReq, successReq, fail401, fail429, fail500, failOther, totalLatency, tokenCount int
-		var lastUsed string
+		var rapiID, totalReq, successReq, fail401, fail429, fail500, failOther, totalLatency, tokenCount sql.NullInt64
+		var alias, lastUsed sql.NullString
 
-		err := rows.Scan(&s.RapiID, &s.Alias, &totalReq, &successReq, &fail401, &fail429, &fail500, &failOther, &totalLatency, &tokenCount, &lastUsed)
+		err := rows.Scan(&rapiID, &alias, &totalReq, &successReq, &fail401, &fail429, &fail500, &failOther, &totalLatency, &tokenCount, &lastUsed)
 		if err != nil {
 			return nil, err
 		}
 
-		s.TotalRequests = totalReq
-		s.SuccessRequests = successReq
-		s.Fail401 = fail401
-		s.Fail429 = fail429
-		s.Fail500 = fail500
-		s.FailOther = failOther
-		s.TokenCount = tokenCount
+		s.RapiID = rapiID.Int64
+		s.Alias = alias.String
+		s.TotalRequests = int(totalReq.Int64)
+		s.SuccessRequests = int(successReq.Int64)
+		s.Fail401 = int(fail401.Int64)
+		s.Fail429 = int(fail429.Int64)
+		s.Fail500 = int(fail500.Int64)
+		s.FailOther = int(failOther.Int64)
+		s.TokenCount = int(tokenCount.Int64)
 
-		if totalReq > 0 {
-			s.SuccessRate = float64(successReq) / float64(totalReq) * 100
-			s.AvgLatencyMs = float64(totalLatency) / float64(totalReq)
+		if s.TotalRequests > 0 {
+			s.SuccessRate = float64(s.SuccessRequests) / float64(s.TotalRequests) * 100
+			s.AvgLatencyMs = float64(totalLatency.Int64) / float64(s.TotalRequests)
 		}
 
-		if lastUsed != "" {
-			s.LastUsed = lastUsed
+		if lastUsed.String != "" {
+			s.LastUsed = lastUsed.String
 		} else {
 			s.LastUsed = "Never"
 		}
@@ -2129,7 +2136,7 @@ func (db *DB) GetRAPIStats() ([]RAPIStat, error) {
 			COALESCE(SUM(m.fail_other), 0) as fail_other,
 			COALESCE(SUM(m.total_latency_ms), 0) as total_latency_ms,
 			COALESCE(SUM(m.token_count), 0) as token_count,
-			MAX(m.last_used) as last_used
+			COALESCE(MAX(m.last_used), '') as last_used
 		FROM rapi_metrics m
 		INNER JOIN rapi r ON m.rapi_id = r.id
 		GROUP BY m.rapi_id, r.alias
@@ -2193,7 +2200,7 @@ func (db *DB) GetRAPIsForLAPIWithStats(lapiID int64) ([]RAPIStat, error) {
 
 	rows, err := db.conn.Query(`
 		SELECT
-			m.rapi_id,
+			r.id,
 			r.alias,
 			COALESCE(m.total_requests, 0) as total_requests,
 			COALESCE(m.success_requests, 0) as success_requests,
@@ -2203,7 +2210,7 @@ func (db *DB) GetRAPIsForLAPIWithStats(lapiID int64) ([]RAPIStat, error) {
 			COALESCE(m.fail_other, 0) as fail_other,
 			COALESCE(m.total_latency_ms, 0) as total_latency_ms,
 			COALESCE(m.token_count, 0) as token_count,
-			m.last_used
+			COALESCE(m.last_used, '') as last_used
 		FROM lapi_rapi_order o
 		INNER JOIN rapi r ON o.rapi_id = r.id
 		LEFT JOIN rapi_metrics m ON m.rapi_id = r.id AND m.lapi_id = ?

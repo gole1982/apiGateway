@@ -627,12 +627,25 @@ func getString(data map[string]interface{}, key string) string {
 	return ""
 }
 
+// getInt 取出事件里的整数值。必须覆盖 int64：网关的埋点是
+// RecordUpstreamSent(requestID, …, keyID int64, platformID int64)，
+// 值经 map[string]interface{} 存进去后动态类型就是 int64，只认 int/float64
+// 会让 selected_key_id / selected_platform_id 恒落 0（Key 维度指标全空）。
+//
+// 事件数据在进程内以原始 Go 类型传递（不经过 JSON 往返），所以这里按实际
+// 传入类型全量覆盖整型；float64 留给将来可能出现的 JSON 解码场景。
 func getInt(data map[string]interface{}, key string) int {
 	if val, ok := data[key]; ok {
 		switch v := val.(type) {
 		case int:
 			return v
+		case int64:
+			return int(v)
+		case int32:
+			return int(v)
 		case float64:
+			return int(v)
+		case float32:
 			return int(v)
 		}
 	}

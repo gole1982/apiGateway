@@ -2543,12 +2543,13 @@ func createWebHandler() http.Handler {
 			return
 		}
 
-		// Enrich with RAPI stats for each LAPI
-		for i := range stats {
-			rapis, err := store.A().GetRAPIsForLAPIWithStats(stats[i].LapiID)
-			if err == nil {
-				stats[i].RAPIs = rapis
-			}
+		// Enrich with RAPI stats for each LAPI.
+		// 查失败不能再静默跳过：这会把整条链的模型明细吞成空数组，面板上
+		// 表现为"接口没有任何节点"，而真实原因是查询出错（历史事故：LEFT
+		// JOIN 的 NULL 扫描失败就是这么被吃掉、长期没人发现的）。
+		if err := enrichLAPIStats(stats, store.A()); err != nil {
+			writeJSONError(w, 500, err)
+			return
 		}
 
 		data, _ := json.Marshal(stats)
@@ -3318,6 +3319,24 @@ func writeJSONError(w http.ResponseWriter, status int, err error) {
 	errResp, _ := json.Marshal(map[string]string{"error": err.Error()})
 	w.WriteHeader(status)
 	w.Write(errResp)
+}
+
+// enrichLAPIStats 为每个接口补上其路由链的模型明细。
+//
+// 任何一条查询失败都必须向上报错，不能像旧实现那样 `if err == nil` 静默
+// 跳过：那会把整条链吞成空数组，面板显示"该接口没有任何节点"，而运维完全
+// 看不到真实原因（LEFT JOIN 的 NULL 扫描失败就是这样被吞了很久）。
+func enrichLAPIStats(stats []db.LAPIStat, st store.Store) error {
+	for i := range stats {
+		rapis, err := st.GetRAPIsForLAPIWithStats(stats[i].LapiID)
+		if err != nil {
+			logger.DefaultConsole().Error("service", "[STATS] enrich lapi rapi stats failed",
+				"lapi_id", stats[i].LapiID, "alias", stats[i].Alias, "error", err.Error())
+			return fmt.Errorf("读取接口 %s 的模型统计失败: %w", stats[i].Alias, err)
+		}
+		stats[i].RAPIs = rapis
+	}
+	return nil
 }
 
 // rapiTestTarget is everything a direct key-model test needs before dialing
