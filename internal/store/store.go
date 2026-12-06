@@ -67,6 +67,21 @@ type Store interface {
 	GetRAPIsForLAPIWithStats(lapiID int64) ([]db.RAPIStat, error)
 }
 
+// ChainNodeStore 是自定义接口调用节点（lapi_chain_node）的本地持久化接缝。
+// 刻意**不进 Store 主接口**：中心 v2 schema 没有这张表，节点表是纯本地定义
+// 数据（与 key_model_blocks 诊断表同一取向）。handler 用类型断言取本地实现；
+// 中心侧 Store 不需要也不应该实现它。
+type ChainNodeStore interface {
+	SetLAPIChainNodes(lapiID int64, nodes []models.LAPIChainNode) error
+	GetLAPIChainNodes(lapiID int64) ([]models.LAPIChainNode, error)
+}
+
+// ChainNodeStoreOf 从 Store 接缝解析本地节点表实现；中心 Store 返回 false。
+func ChainNodeStoreOf(s Store) (ChainNodeStore, bool) {
+	cns, ok := s.(ChainNodeStore)
+	return cns, ok
+}
+
 // *db.DB 满足接口（本地实现零包装、零行为变化）。
 var _ Store = (*db.DB)(nil)
 

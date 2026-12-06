@@ -988,11 +988,17 @@ func (s *Store) FindLAPIByModelIdentity(vendor, series, version, suffix string) 
 }
 
 func lapiRow(l *models.LAPI) map[string]any {
-	return map[string]any{
+	row := map[string]any{
 		"alias": l.Alias, "notes": l.Notes, "enabled": l.Enabled,
 		"vendor": l.Vendor, "series": l.Series, "model_name": l.ModelName,
 		"version": l.Version, "suffix": l.Suffix, "updated_at": nowPtr(),
 	}
+	// source 是本地新增列；中心 v2 schema 尚无此列时 PostgREST 会拒整行，
+	// 所以只在调用方显式带上时才发送（auto/custom 才写）。
+	if l.Source == "auto" || l.Source == "custom" {
+		row["source"] = l.Source
+	}
+	return row
 }
 
 func (s *Store) CreateLAPI(u *models.LAPI) error {

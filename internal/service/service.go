@@ -2402,6 +2402,9 @@ func createWebHandler() http.Handler {
 			lapi.Alias = strings.ToLower(strings.TrimSpace(lapi.Alias))
 			// 新建默认启用：关闭是显式运维动作，走 toggle/编辑页。
 			lapi.Enabled = true
+			// 面板手工创建的接口一律记为 custom（可编辑/禁用/删除调用链）；
+			// auto 接口只由模型补全身份后的自动映射产生（ensureRAPILAPI）。
+			lapi.Source = "custom"
 			if err := store.A().CreateLAPI(&lapi); err != nil {
 				logger.DefaultConsole().Error("service", "[API] CreateLAPI failed",
 					"alias", lapi.Alias, "error", err.Error())
@@ -2493,6 +2496,13 @@ func createWebHandler() http.Handler {
 		lapiID, ok := parseID(parts[0])
 		if !ok {
 			http.Error(w, `{"error":"invalid path"}`, 400)
+			return
+		}
+
+		// 自定义接口调用节点：/api/lapis/{id}/nodes
+		//（平台 / Key / 自生成接口 引用；模型节点仍走 /rapis）
+		if len(parts) >= 2 && parts[1] == "nodes" {
+			handleLAPIChainNodes(w, r, lapiID)
 			return
 		}
 
@@ -3238,6 +3248,10 @@ func createLAPIForIdentity(rapi *models.RAPI) *models.LAPI {
 	}
 	if prev, err := store.A().GetLAPIByAlias(alias); err == nil && prev != nil {
 		prev.Vendor, prev.Series, prev.Version, prev.Suffix = rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix
+		// 同名手工接口补上身份后升格为 auto：它已经是模型自动映射的落点。
+		if prev.Source == "" || prev.Source == "custom" {
+			prev.Source = "auto"
+		}
 		if err := store.A().UpdateLAPI(prev); err != nil {
 			logger.DefaultConsole().Error("service", "[AUTO-MAP] backfill lapi identity failed",
 				"lapi", prev.Alias, "error", err.Error())
@@ -3253,6 +3267,7 @@ func createLAPIForIdentity(rapi *models.RAPI) *models.LAPI {
 		Version: rapi.Version,
 		Suffix:  rapi.Suffix,
 		Enabled: true,
+		Source:  "auto",
 	}
 	if err := store.A().CreateLAPI(lapi); err != nil {
 		logger.DefaultConsole().Error("service", "[AUTO-MAP] create lapi failed",
@@ -3319,6 +3334,73 @@ func writeJSONError(w http.ResponseWriter, status int, err error) {
 	errResp, _ := json.Marshal(map[string]string{"error": err.Error()})
 	w.WriteHeader(status)
 	w.Write(errResp)
+}
+
+// handleLAPIChainNodes 读写自定义接口的非模型调用节点
+// （platform / key / lapi 引用）。节点表是纯本地定义数据，中心侧
+// Store 不实现它（见 store.ChainNodeStore 的说明），管理模式下
+// 写节点会被明确拒绝而不是静默丢失。
+func handleLAPIChainNodes(w http.ResponseWriter, r *http.Request, lapiID int64) {
+	cns, ok := store.ChainNodeStoreOf(store.A())
+	if !ok {
+		writeJSONError(w, 501, fmt.Errorf("中心模式不支持自定义接口调用节点（lapi_chain_node 仅本地）"))
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		nodes, err := cns.GetLAPIChainNodes(lapiID)
+		if err != nil {
+			writeJSONError(w, 500, err)
+			return
+		}
+		data, _ := json.Marshal(nodes)
+		w.Write(data)
+	case http.MethodPut:
+		var nodes []models.LAPIChainNode
+		if err := json.NewDecoder(r.Body).Decode(&nodes); err != nil {
+			http.Error(w, `{"error":"invalid json"}`, 400)
+			return
+		}
+		// 引用完整性：节点类型决定必须携带哪个引用字段。
+		ownAlias := ""
+		if l, err := store.A().GetLAPIByID(lapiID); err == nil && l != nil {
+			ownAlias = l.Alias
+		}
+		for _, n := range nodes {
+			switch n.NodeKind {
+			case "platform":
+				if n.PlatformID <= 0 {
+					writeJSONError(w, 400, fmt.Errorf("平台节点缺少 platform_id"))
+					return
+				}
+			case "key":
+				if n.CredentialID <= 0 {
+					writeJSONError(w, 400, fmt.Errorf("Key 节点缺少 credential_id"))
+					return
+				}
+			case "lapi":
+				if strings.TrimSpace(n.LAPIAlias) == "" {
+					writeJSONError(w, 400, fmt.Errorf("接口节点缺少 lapi_alias"))
+					return
+				}
+				// 不允许把接口挂进自己的链（自引用）。
+				if ownAlias != "" && strings.EqualFold(n.LAPIAlias, ownAlias) {
+					writeJSONError(w, 400, fmt.Errorf("接口不能作为自己的调用节点"))
+					return
+				}
+			default:
+				writeJSONError(w, 400, fmt.Errorf("未知节点类型 %q（platform / key / lapi）", n.NodeKind))
+				return
+			}
+		}
+		if err := cns.SetLAPIChainNodes(lapiID, nodes); err != nil {
+			writeJSONError(w, 500, err)
+			return
+		}
+		w.Write([]byte(`{"success":true}`))
+	default:
+		http.Error(w, `{"error":"method not allowed"}`, 405)
+	}
 }
 
 // enrichLAPIStats 为每个接口补上其路由链的模型明细。

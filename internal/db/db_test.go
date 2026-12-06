@@ -102,6 +102,16 @@ func setupTestDB(t *testing.T) *DB {
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);
+		CREATE TABLE IF NOT EXISTS lapi_chain_node (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			lapi_id INTEGER NOT NULL,
+			node_kind TEXT NOT NULL,
+			platform_id INTEGER NOT NULL DEFAULT 0,
+			credential_id INTEGER NOT NULL DEFAULT 0,
+			lapi_alias TEXT NOT NULL DEFAULT '',
+			order_index INTEGER NOT NULL DEFAULT 0,
+			FOREIGN KEY (lapi_id) REFERENCES lapi(id) ON DELETE CASCADE
+		);
 		CREATE TABLE IF NOT EXISTS lapi_rapi_order (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			lapi_id INTEGER NOT NULL,
@@ -184,6 +194,10 @@ func setupTestDB(t *testing.T) *DB {
 	if _, err := MigrateNaturalKeysConn(conn); err != nil {
 		t.Fatalf("natural-key migration: %v", err)
 	}
+
+	// lapi.source / lapi_chain_node 等收尾列由迁移链补齐（不重跑 initAtPath，
+	// 它会另开连接重建整套 schema）；直接调对应迁移，保持单连接。
+	instance.migrateAddLAPISourceColumn()
 
 	t.Cleanup(func() {
 		conn.Close()
@@ -597,6 +611,105 @@ func TestLAPICRUD(t *testing.T) {
 	lapis, _ = db.GetLAPIs()
 	if len(lapis) != 0 {
 		t.Errorf("GetLAPIs after delete returned %d, want 0", len(lapis))
+	}
+}
+
+// TestLAPISourceSemantics 覆盖 lapi.source 的读写口径：
+//   - 显式 auto/custom 原样存取；
+//   - 空串入库 → 读取时按四段身份推断（有身份 = auto，全空 = custom）；
+//   - UpdateLAPI 空 source 不覆盖既有值。
+func TestLAPISourceSemantics(t *testing.T) {
+	db := setupTestDB(t)
+
+	auto := &models.LAPI{Alias: "auto-if", Vendor: "openai", Series: "gpt", Version: "5.2", Suffix: "mini", Source: "auto"}
+	if err := db.CreateLAPI(auto); err != nil {
+		t.Fatalf("CreateLAPI(auto): %v", err)
+	}
+	custom := &models.LAPI{Alias: "custom-if"}
+	if err := db.CreateLAPI(custom); err != nil {
+		t.Fatalf("CreateLAPI(custom): %v", err)
+	}
+	emptySrc := &models.LAPI{Alias: "empty-if", Vendor: "z-ai", Series: "glm"}
+	if err := db.CreateLAPI(emptySrc); err != nil {
+		t.Fatalf("CreateLAPI(empty source): %v", err)
+	}
+
+	got, err := db.GetLAPIByAlias("auto-if")
+	if err != nil || got.Source != "auto" {
+		t.Fatalf("GetLAPIByAlias(auto-if).Source = %q, err %v, want auto", got.Source, err)
+	}
+	got, _ = db.GetLAPIByAlias("custom-if")
+	if got.Source != "custom" {
+		t.Errorf("custom-if source = %q, want custom (four empty fields infer custom)", got.Source)
+	}
+	// 空串入库 + 部分身份 → 读取端推断 auto。
+	got, _ = db.GetLAPIByAlias("empty-if")
+	if got.Source != "auto" {
+		t.Errorf("empty-if source = %q, want auto (identity present)", got.Source)
+	}
+
+	// UpdateLAPI 不带 source → 保留原值。
+	got.Alias = "auto-if-2"
+	got.Source = ""
+	if err := db.UpdateLAPI(got); err != nil {
+		t.Fatalf("UpdateLAPI: %v", err)
+	}
+	got2, _ := db.GetLAPIByAlias("auto-if-2")
+	if got2.Source != "auto" {
+		t.Errorf("source after empty-source update = %q, want auto (preserved)", got2.Source)
+	}
+}
+
+// TestLAPIChainNodesRoundTrip 覆盖自定义接口调用节点的整链替换与读回，
+// 以及删除接口时节点随 FK 级联清理。
+func TestLAPIChainNodesRoundTrip(t *testing.T) {
+	db := setupTestDB(t)
+
+	l := &models.LAPI{Alias: "chain-if", Source: "custom"}
+	if err := db.CreateLAPI(l); err != nil {
+		t.Fatalf("CreateLAPI: %v", err)
+	}
+	nodes := []models.LAPIChainNode{
+		{NodeKind: "platform", PlatformID: 7},
+		{NodeKind: "key", CredentialID: 42},
+		{NodeKind: "lapi", LAPIAlias: "auto-if"},
+	}
+	if err := db.SetLAPIChainNodes(l.ID, nodes); err != nil {
+		t.Fatalf("SetLAPIChainNodes: %v", err)
+	}
+	got, err := db.GetLAPIChainNodes(l.ID)
+	if err != nil {
+		t.Fatalf("GetLAPIChainNodes: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("GetLAPIChainNodes returned %d nodes, want 3", len(got))
+	}
+	if got[0].NodeKind != "platform" || got[0].PlatformID != 7 || got[0].OrderIndex != 0 {
+		t.Errorf("node[0] = %+v, want platform/7/order0", got[0])
+	}
+	if got[1].NodeKind != "key" || got[1].CredentialID != 42 {
+		t.Errorf("node[1] = %+v, want key/42", got[1])
+	}
+	if got[2].NodeKind != "lapi" || got[2].LAPIAlias != "auto-if" {
+		t.Errorf("node[2] = %+v, want lapi/auto-if", got[2])
+	}
+
+	// 整链替换：旧节点必须全部消失。
+	if err := db.SetLAPIChainNodes(l.ID, []models.LAPIChainNode{{NodeKind: "platform", PlatformID: 9}}); err != nil {
+		t.Fatalf("SetLAPIChainNodes(replace): %v", err)
+	}
+	got, _ = db.GetLAPIChainNodes(l.ID)
+	if len(got) != 1 || got[0].PlatformID != 9 {
+		t.Errorf("after replace got %+v, want single platform/9 node", got)
+	}
+
+	// 删除接口 → 节点级联清理。
+	if err := db.DeleteLAPI(l.ID); err != nil {
+		t.Fatalf("DeleteLAPI: %v", err)
+	}
+	got, _ = db.GetLAPIChainNodes(l.ID)
+	if len(got) != 0 {
+		t.Errorf("chain nodes after lapi delete = %d, want 0", len(got))
 	}
 }
 

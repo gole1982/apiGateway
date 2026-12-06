@@ -202,10 +202,14 @@ func setMerging(on bool) {
 // 不经过 Store 接缝，不会误标。
 type edgeStore struct {
 	store.Store
+	// local 是本地 SQLite 实现：lapi_chain_node 等纯本地定义数据不在
+	// store.Store 主接口里（中心没有这张表），edgeStore 必须持有具体类型
+	// 才能转发；内嵌接口不会提升底层具体类型的方法。
+	local *db.DB
 }
 
 func wrapEdgeStore(local *db.DB) *edgeStore {
-	return &edgeStore{Store: local}
+	return &edgeStore{Store: local, local: local}
 }
 
 func (s *edgeStore) mark(reason string) { markEdgeDirty(reason) }
@@ -411,4 +415,20 @@ func (s *edgeStore) SetLAPIRAPIOrder(lapiID int64, rapiIDs []int64) error {
 	}
 	s.mark("路由链调整")
 	return nil
+}
+
+// 自定义接口调用节点（lapi_chain_node）是纯本地定义数据：中心 Store 不实现
+// ChainNodeStore（见 store.ChainNodeStore 注释），所以 edgeStore 必须显式
+// 转发这两个方法，否则 store.A() 的类型断言拿不到具体实现，节点端点会
+// 误答 501。内嵌接口不会把底层具体类型的方法提升出来——必须手写。
+func (s *edgeStore) SetLAPIChainNodes(lapiID int64, nodes []models.LAPIChainNode) error {
+	if err := s.local.SetLAPIChainNodes(lapiID, nodes); err != nil {
+		return err
+	}
+	s.mark("接口调用节点")
+	return nil
+}
+
+func (s *edgeStore) GetLAPIChainNodes(lapiID int64) ([]models.LAPIChainNode, error) {
+	return s.local.GetLAPIChainNodes(lapiID)
 }

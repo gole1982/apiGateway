@@ -2719,11 +2719,15 @@
                         <button class="btn btn-secondary btn-sm" @click="closeDetail">← 返回列表</button>
                         <span class="toolbar__title u-mono">{{ rapiDisplayName(rapiDetail) }}</span>
                         <span class="platform-type type-static u-pointer" @click="openDetail('platform', rapiDetail.platform_id)" title="查看平台详情">{{ getPlatformName(rapiDetail.platform_id) }} ›</span>
+                        <span v-if="isRapiUndefined(rapiDetail)"
+                              class="chip" style="cursor:default;color:var(--color-warning);border-color:rgba(245,158,11,0.3);background:rgba(245,158,11,0.08);"
+                              title="四段身份（厂商/系列/版本/后缀）未补全">未定义</span>
                         <span :class="['plat-toggle', rapiDetail.enabled ? (rapiDetail.available ? 'on' : 'invalid') : 'off']" class="u-noevents">
                             <span class="plat-toggle-dot"></span>
                             {{ rapiDetail.enabled ? (rapiDetail.available ? '生效' : '失效') : '禁用' }}
                         </span>
                         <div class="u-flex-gap8 toolbar__end">
+                            <button v-if="isRapiUndefined(rapiDetail)" class="btn btn-sm" style="background:rgba(245,158,11,0.12);color:var(--color-warning);border:1px solid rgba(245,158,11,0.3);" @click="openRapiModal(rapiDetail)" title="补全厂商/系列/版本/后缀四段身份，保存后清除未定义标记并自动挂入生成接口">定义属性</button>
                             <button v-if="rapiDetail.enabled && !rapiDetail.available" class="btn btn-sm" style="background:rgba(239,68,68,0.12);color:var(--color-danger);border:1px solid rgba(239,68,68,0.3);" @click="restoreRapi(rapiDetail)" title="重试连接，成功则恢复生效状态">重试</button>
                             <button class="plat-toggle" :class="rapiDetail.enabled ? 'on' : 'off'" @click="toggleRapi(rapiDetail)">
                                 <span class="plat-toggle-dot"></span>
@@ -2836,6 +2840,11 @@
                                 @click="openDetail('rapi', rapi.id)">
                                 <td style="max-width:260px;">
                                     <span style="font-weight:600;color:var(--color-primary);font-family:var(--font-mono);">{{ rapiDisplayName(rapi) }}</span>
+                                    <span v-if="isRapiUndefined(rapi)"
+                                          class="u-pointer"
+                                          title="四段身份（厂商/系列/版本/后缀）未补全，点击定义属性"
+                                          style="margin-left:6px;font-size:0.66rem;font-weight:700;color:var(--color-warning);background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3);border-radius:3px;padding:1px 6px;white-space:nowrap;"
+                                          @click.stop="openDefineAttrs(rapi)">未定义</span>
                                     <div v-if="!rapi.available"
                                          style="display:flex;align-items:center;gap:4px;font-size:0.72rem;color:var(--color-danger);margin-top:3px;"
                                          :title="rapi.unavailable_reason || '平台级失效（如 403/402），需手动恢复'">
@@ -2914,17 +2923,22 @@
                     <div class="toolbar">
                         <button class="btn btn-secondary btn-sm" @click="closeDetail">← 返回列表</button>
                         <span class="toolbar__title u-mono">{{ lapiDetail.alias }}</span>
+                        <span class="chip" :class="isAutoLapi(lapiDetail) ? 'active' : ''" style="cursor:default;"
+                              :title="isAutoLapi(lapiDetail) ? '自动生成接口：由模型补全身份后自动创建，只能调整调用节点顺序' : '自定义接口：可增删改/禁用/删除调用链'">
+                            {{ isAutoLapi(lapiDetail) ? '自动生成' : '自定义' }}
+                        </span>
                         <span :class="['plat-toggle', lapiDetail.enabled ? 'on' : 'off']" class="u-noevents">
                             <span class="plat-toggle-dot"></span>
                             {{ lapiDetail.enabled ? '生效' : '禁用' }}
                         </span>
                         <div class="u-flex-gap8 toolbar__end">
-                            <button class="plat-toggle" :class="lapiDetail.enabled ? 'on' : 'off'" @click="toggleLapi(lapiDetail)">
+                            <button v-if="!isAutoLapi(lapiDetail)" class="plat-toggle" :class="lapiDetail.enabled ? 'on' : 'off'" @click="toggleLapi(lapiDetail)">
                                 <span class="plat-toggle-dot"></span>
                                 {{ lapiDetail.enabled ? '生效' : '禁用' }}
                             </button>
-                            <button class="btn btn-secondary btn-sm" @click="editLapiRoutes(lapiDetail)">编排路由链</button>
-                            <button class="btn btn-primary btn-sm" @click="openLapiModal(lapiDetail)">修改</button>
+                            <button class="btn btn-secondary btn-sm" @click="editLapiRoutes(lapiDetail)">{{ isAutoLapi(lapiDetail) ? '调整节点顺序' : '编排路由链' }}</button>
+                            <button v-if="!isAutoLapi(lapiDetail)" class="btn btn-secondary btn-sm" @click="openLapiNodes(lapiDetail)">调用节点（平台/Key/接口）</button>
+                            <button v-if="!isAutoLapi(lapiDetail)" class="btn btn-primary btn-sm" @click="openLapiModal(lapiDetail)">修改</button>
                         </div>
                     </div>
 
@@ -2950,10 +2964,13 @@
 
                     <div class="glass-card" style="padding:18px;">
                         <div class="card-header-row u-mb12">
-                            <span class="card-title">路由链（{{ (lapiDetail._rapis || []).length }} 个节点，按序容灾）</span>
-                            <button class="btn btn-secondary btn-sm" @click="editLapiRoutes(lapiDetail)">编排 ›</button>
+                            <span class="card-title">路由链（{{ (lapiDetail._rapis || []).length + (lapiDetail._nodes || []).length }} 个节点，按序容灾）</span>
+                            <div class="u-flex-gap8">
+                                <button class="btn btn-secondary btn-sm" @click="editLapiRoutes(lapiDetail)">{{ isAutoLapi(lapiDetail) ? '调整顺序 ›' : '编排 ›' }}</button>
+                                <button v-if="!isAutoLapi(lapiDetail)" class="btn btn-secondary btn-sm" @click="openLapiNodes(lapiDetail)">调用节点 ›</button>
+                            </div>
                         </div>
-                        <div v-if="!(lapiDetail._rapis && lapiDetail._rapis.length)" style="color:var(--text-muted);font-size:0.84rem;">暂无编排模型，点击"编排"添加</div>
+                        <div v-if="!((lapiDetail._rapis && lapiDetail._rapis.length) || (lapiDetail._nodes && lapiDetail._nodes.length))" style="color:var(--text-muted);font-size:0.84rem;">暂无编排节点，点击"编排"添加</div>
                         <div v-else style="display:flex;flex-direction:column;gap:6px;">
                             <div v-for="(r, idx) in lapiDetail._rapis" :key="'ldr-'+r.id"
                                  style="display:flex;align-items:center;gap:10px;cursor:pointer;font-size:0.84rem;padding:6px 10px;border-radius:6px;border:1px solid rgba(255,255,255,0.05);"
@@ -2973,6 +2990,17 @@
                                 </template>
                                 <span class="u-muted">›</span>
                             </div>
+                            <!-- 自定义接口的非模型调用节点（平台 / Key / 自生成接口引用） -->
+                            <div v-for="(n, idx) in lapiDetail._nodes" :key="'ldn-'+n.id+'-'+idx"
+                                 style="display:flex;align-items:center;gap:10px;font-size:0.84rem;padding:6px 10px;border-radius:6px;border:1px dashed rgba(148,163,184,0.3);"
+                                 :class="n.node_kind === 'lapi' ? 'u-pointer' : ''"
+                                 @click="n.node_kind === 'lapi' && openDetail('lapi', (lapis.find(x => x.alias === n.lapi_alias) || {}).id)">
+                                <span style="font-family:var(--font-mono);color:var(--text-muted);">{{ (lapiDetail._rapis || []).length + idx + 1 }}.</span>
+                                <span class="chip" style="cursor:default;font-size:0.68rem;">{{ chainNodeKindLabel(n) }}</span>
+                                <span style="font-family:var(--font-mono);font-weight:600;color:var(--text-primary);">{{ chainNodeLabel(n) }}</span>
+                                <span class="u-flex1"></span>
+                                <span v-if="n.node_kind === 'lapi'" class="u-muted">›</span>
+                            </div>
                         </div>
                     </div>
 
@@ -2981,12 +3009,16 @@
                 </template>
 
                 <template v-else>
+                <!-- 接口两标签：自动生成（只可调节点顺序） / 自定义（可增删改调用链） -->
                 <div class="toolbar">
+                    <span class="chip" :class="{ active: lapiTab === 'auto' }" @click="setLapiTab('auto')">自动生成的接口（{{ autoLapis.length }}）</span>
+                    <span class="chip" :class="{ active: lapiTab === 'custom' }" @click="setLapiTab('custom')">自定义接口（{{ customLapis.length }}）</span>
                     <div class="search-container toolbar__search">
                         <svg class="search-icon-svg" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
                         <input type="text" class="form-control" placeholder="模糊过滤接口别名或候选模型..." v-model="lapiSearchQuery">
                     </div>
-                    <button class="btn btn-primary btn-add toolbar__end" @click="openLapiModal(null)">+ 创建接口</button>
+                    <button v-if="lapiTab === 'custom'" class="btn btn-primary btn-add toolbar__end" @click="openLapiModal(null)">+ 创建自定义接口</button>
+                    <span v-else class="u-muted-md toolbar__end" title="自动生成的接口由模型补全身份后自动创建，只能调整调用节点顺序">自动生成，无需手工创建</span>
                 </div>
                 <div class="table-responsive">
                     <table>
@@ -4142,6 +4174,70 @@
                 </div>
             </div>
 
+            <!-- 4a2. CUSTOM INTERFACE CHAIN NODES MODAL（平台 / Key / 自生成接口引用） -->
+            <div v-if="lapiNodesModal.show" class="modal-overlay" @click.self="closeLapiNodesModal">
+                <div class="modal-container" style="max-width: 650px;">
+                    <div class="modal-header">
+                        <h3>⛓️ 调用节点: 自定义接口 {{ lapiNodesModal.lapi?.alias }}</h3>
+                        <button class="btn btn-secondary btn-sm" @click="closeLapiNodesModal">✕</button>
+                    </div>
+                    <div class="modal-body">
+                        <p style="font-size:0.88rem;color:var(--text-secondary);margin-bottom:12px;">
+                            自定义接口的调用链由「模型节点」（在编排路由链里维护）与这里的「非模型节点」（平台 / Key / 自生成接口）组成。
+                        </p>
+
+                        <div class="chain-visualizer">
+                            <div v-for="(item, idx) in lapiNodesModal.nodes" :key="'cdn-'+idx"
+                                 class="chain-visual-item">
+                                <div class="chain-drag-handle">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="5" r="1" fill="currentColor"/><circle cx="15" cy="5" r="1" fill="currentColor"/><circle cx="9" cy="12" r="1" fill="currentColor"/><circle cx="15" cy="12" r="1" fill="currentColor"/><circle cx="9" cy="19" r="1" fill="currentColor"/><circle cx="15" cy="19" r="1" fill="currentColor"/></svg>
+                                </div>
+                                <div class="chain-node-info">
+                                    <div class="chain-index">{{ idx + 1 }}</div>
+                                    <div class="chain-node-text">
+                                        <span class="chain-node-name">{{ chainNodeLabel(item) }}</span>
+                                        <span class="chain-node-platform">{{ chainNodeKindLabel(item) }}</span>
+                                    </div>
+                                </div>
+                                <div class="chain-node-actions">
+                                    <button class="btn btn-secondary btn-sm btn-icon" @click.stop="moveChainNodeUp(idx)" title="上移">↑</button>
+                                    <button class="btn btn-secondary btn-sm btn-icon" @click.stop="moveChainNodeDown(idx)" title="下移">↓</button>
+                                    <button class="btn btn-danger btn-sm btn-icon" @click.stop="removeChainNode(idx)" title="移除">✕</button>
+                                </div>
+                            </div>
+                            <div v-if="lapiNodesModal.nodes.length === 0" style="text-align:center;color:var(--text-muted);font-size:0.85rem;padding:20px 0;">
+                                暂无非模型节点，在下方选择类型添加。
+                            </div>
+                        </div>
+
+                        <div style="margin-top:20px;border-top:1px solid rgba(255,255,255,0.05);padding-top:20px;">
+                            <label style="font-weight:600;font-size:0.88rem;color:var(--text-secondary);display:block;margin-bottom:10px;">添加节点</label>
+                            <div class="u-flex-gap8" style="align-items:center;">
+                                <select class="form-control" style="width:auto;min-width:110px;" v-model="lapiNodesModal.kind">
+                                    <option value="platform">平台</option>
+                                    <option value="key">Key</option>
+                                    <option value="lapi">自生成接口</option>
+                                </select>
+                                <select v-if="lapiNodesModal.kind === 'platform'" class="form-control" style="width:auto;min-width:160px;" v-model="lapiNodesModal.platformId">
+                                    <option value="" disabled>选择平台…</option>
+                                    <option v-for="p in platforms" :key="'np-'+p.id" :value="String(p.id)">{{ p.name }}</option>
+                                </select>
+                                <select v-else-if="lapiNodesModal.kind === 'key'" class="form-control" style="width:auto;min-width:160px;" v-model="lapiNodesModal.credentialId">
+                                    <option value="" disabled>选择 Key…</option>
+                                    <option v-for="k in keysList" :key="'nk-'+k.id" :value="String(k.id)">{{ k.platform_name }} #{{ k.key_index }}{{ k.label ? ' · ' + k.label : '' }}</option>
+                                </select>
+                                <input v-else type="text" class="form-control" style="width:auto;min-width:160px;" placeholder="接口名（自动生成接口的 alias）" v-model="lapiNodesModal.lapiAlias">
+                                <button class="btn btn-secondary" @click="addChainNode">＋ 添加</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button class="btn btn-secondary" @click="closeLapiNodesModal">取消</button>
+                        <button class="btn btn-primary" @click="saveLapiNodes">确认保存节点</button>
+                    </div>
+                </div>
+            </div>
+
             <!-- 4b. ADD-TO-LAPI QUICK MODAL -->
             <div v-if="addToLapiModal.show" class="modal-overlay" @click.self="closeAddToLapiModal">
                 <div class="modal-container" style="max-width:440px;">
@@ -5038,9 +5134,112 @@
                 const lapiDetail = computed(() => detail.type === 'lapi'
                     ? (lapis.value.find(l => Number(l.id) === Number(detail.id)) || null) : null);
 
+                // ---- 「未定义」标记与接口两标签 ----
+                // 未定义 = 四段身份（vendor/series/version/suffix）没补全。
+                // 点击「定义属性」进入模型编辑弹窗补全并保存；保存成功且四段
+                // 齐全后，后端 syncRAPILAPIMapping 会自动新建/加入按身份生成的
+                // 接口（source=auto），标记随之清除（它本来就是派生值，不落库）。
+                const isRapiUndefined = (r) => !!r && !(
+                    (r.vendor || '').trim() && (r.series || '').trim() &&
+                    (r.version || '').trim() && (r.suffix || '').trim()
+                );
+                const undefinedRapis = computed(() => rapis.value.filter(isRapiUndefined));
+                const openDefineAttrs = (rapi) => {
+                    if (!rapi) return;
+                    openDetail('rapi', rapi.id);
+                    openRapiModal(rapi);
+                };
+                // 接口分类：auto = 自动生成（只可调节点顺序）；custom = 自定义
+                // （可增删改/禁用/删除调用链）。source 由后端归一，旧数据按
+                // 四段身份推断。
+                const isAutoLapi = (l) => (l.source || 'custom') === 'auto';
+                const autoLapis = computed(() => lapis.value.filter(isAutoLapi));
+                const customLapis = computed(() => lapis.value.filter(l => !isAutoLapi(l)));
+                // LAPI 页顶部标签：auto | custom（默认 auto）。
+                const lapiTab = ref('auto');
+                const setLapiTab = (t) => { lapiTab.value = t; };
+
                 const headersModal = reactive({ show: false, rapi: null, headers: [] });
                 const lapiModal = reactive({ show: false, item: null, fromRapiId: 0, form: { alias: '', notes: '', vendor: '', series: '', version: '', suffix: '' } });
                 const lapiRoutesModal = reactive({ show: false, lapi: null, chain: [], selectedRapiId: '' });
+                // 自定义接口调用节点编辑（platform / key / lapi 引用）。
+                // 模型节点仍走 lapiRoutesModal / lapi_rapi_order；这里只编排
+                // 非模型节点。节点列表与模型节点在详情里合并展示。
+                const lapiNodesModal = reactive({ show: false, lapi: null, nodes: [], kind: '', platformId: '', credentialId: '', lapiAlias: '' });
+                const openLapiNodes = (lapi) => {
+                    lapiNodesModal.lapi = lapi;
+                    lapiNodesModal.nodes = (lapi._nodes || []).map(n => ({ ...n }));
+                    lapiNodesModal.kind = 'platform';
+                    lapiNodesModal.platformId = '';
+                    lapiNodesModal.credentialId = '';
+                    lapiNodesModal.lapiAlias = '';
+                    lapiNodesModal.show = true;
+                };
+                const closeLapiNodesModal = () => { lapiNodesModal.show = false; };
+                const addChainNode = () => {
+                    const m = lapiNodesModal;
+                    const node = { node_kind: m.kind, platform_id: 0, credential_id: 0, lapi_alias: '' };
+                    if (m.kind === 'platform') {
+                        node.platform_id = Number(m.platformId) || 0;
+                        if (!node.platform_id) { showToast('无法添加', '请选择平台', 'warning'); return; }
+                    } else if (m.kind === 'key') {
+                        node.credential_id = Number(m.credentialId) || 0;
+                        if (!node.credential_id) { showToast('无法添加', '请选择 Key', 'warning'); return; }
+                    } else {
+                        node.lapi_alias = (m.lapiAlias || '').trim();
+                        if (!node.lapi_alias) { showToast('无法添加', '请填写接口名', 'warning'); return; }
+                    }
+                    m.nodes.push(node);
+                };
+                const removeChainNode = (idx) => { lapiNodesModal.nodes.splice(idx, 1); };
+                const moveChainNodeUp = (idx) => {
+                    if (idx <= 0) return;
+                    const a = lapiNodesModal.nodes;
+                    [a[idx], a[idx - 1]] = [a[idx - 1], a[idx]];
+                };
+                const moveChainNodeDown = (idx) => {
+                    const a = lapiNodesModal.nodes;
+                    if (idx >= a.length - 1) return;
+                    [a[idx], a[idx + 1]] = [a[idx + 1], a[idx]];
+                };
+                const saveLapiNodes = async () => {
+                    const lapi = lapiNodesModal.lapi;
+                    if (!lapi) return;
+                    try {
+                        const r = await fetch(`/api/lapis/${lapi.id}/nodes`, {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(lapiNodesModal.nodes.map(n => ({
+                                node_kind: n.node_kind,
+                                platform_id: n.platform_id || 0,
+                                credential_id: n.credential_id || 0,
+                                lapi_alias: n.lapi_alias || '',
+                            })))
+                        });
+                        if (r.ok) {
+                            lapi._nodes = lapiNodesModal.nodes.map(n => ({ ...n }));
+                            showToast('成功', '自定义接口调用节点已更新', 'success');
+                            closeLapiNodesModal();
+                            refreshData();
+                        } else {
+                            const d = await r.json().catch(() => ({}));
+                            showToast('保存失败', d.error || `服务器返回 ${r.status}`, 'error');
+                        }
+                    } catch (e) {
+                        showToast('保存失败', '网络请求失败', 'error');
+                    }
+                };
+                // 节点展示名：平台 → 平台名；Key → #index/label；接口 → alias。
+                const chainNodeLabel = (n) => {
+                    if (!n) return '';
+                    if (n.node_kind === 'platform') return getPlatformName(n.platform_id);
+                    if (n.node_kind === 'key') {
+                        const k = keysList.value.find(x => Number(x.id) === Number(n.credential_id));
+                        return k ? keyShortLabel(k) : ('Key #' + n.credential_id);
+                    }
+                    return n.lapi_alias || '(接口)';
+                };
+                const chainNodeKindLabel = (n) => ({ platform: '平台', key: 'Key', lapi: '接口' }[n && n.node_kind] || n && n.node_kind || '');
                 const importWizard = reactive({ show: false, platform: null, keyId: null, loading: false, fetchError: '', emptyList: false, models: [], selected: [], manualInput: '', existing: {}, manualAdded: [], goPlayground: false });
                 // 各分类折叠状态：默认全部展开，用户可点击标题折叠/展开。
                 // 每个分类体独立滚动，避免大类目把其他类目挤到视线外。
@@ -5134,12 +5333,16 @@
                 );
 
                 const filteredLapis = computed(() => {
-                    if (!lapiSearchQuery.value) return lapis.value;
-                    const query = lapiSearchQuery.value.toLowerCase();
-                    return lapis.value.filter(l =>
-                        (l.alias && l.alias.toLowerCase().includes(query)) ||
-                        (l._rapis && l._rapis.some(r => rapiDisplayName(r).toLowerCase().includes(query)))
-                    );
+                    // 顶部标签先行分流：自动生成 / 自定义各看各的。
+                    let list = lapiTab.value === 'custom' ? customLapis.value : autoLapis.value;
+                    if (lapiSearchQuery.value) {
+                        const query = lapiSearchQuery.value.toLowerCase();
+                        list = list.filter(l =>
+                            (l.alias && l.alias.toLowerCase().includes(query)) ||
+                            (l._rapis && l._rapis.some(r => rapiDisplayName(r).toLowerCase().includes(query)))
+                        );
+                    }
+                    return list;
                 });
                 const sortedLapis = computed(() =>
                     [...filteredLapis.value].sort((a, b) => lapiRank(a) - lapiRank(b))
@@ -5857,6 +6060,16 @@
                                 item._rapis = details.ok ? await details.json() : [];
                             } catch (e) {
                                 item._rapis = [];
+                            }
+                            // 自定义接口 additionally carry non-model chain nodes
+                            // (platform / key / lapi refs). Auto interfaces never
+                            // write this table, so the fetch is cheap-empty for them;
+                            // we still request it so the editor can show existing nodes.
+                            try {
+                                const nodes = await fetch(`/api/lapis/${item.id}/nodes`);
+                                item._nodes = nodes.ok ? (await nodes.json()) : [];
+                            } catch (e) {
+                                item._nodes = [];
                             }
                         }));
                     } catch (e) {}
@@ -8378,6 +8591,10 @@
                     importWizard, closeImportWizard, importSelectedModels, quickDiscoverAndTest, addManualModel, removeManualSession, deleteManualExisting,
                     importToAdd, importToRemove, wizardSections, selectAllFiltered, clearSelection, wizardCollapsed, toggleSection, bindKeyToModelPool, poolJoinState,
                     lapiRoutesModal, editLapiRoutes, closeLapiRoutesModal, moveRouteUp, moveRouteDown, removeRoute, addRouteToChain, quickAddToChain, saveLapiRoutes,
+                    // 「未定义」标记 + 接口两标签 + 自定义接口调用节点
+                    isRapiUndefined, undefinedRapis, openDefineAttrs,
+                    isAutoLapi, autoLapis, customLapis, lapiTab, setLapiTab,
+                    lapiNodesModal, openLapiNodes, closeLapiNodesModal, addChainNode, removeChainNode, moveChainNodeUp, moveChainNodeDown, saveLapiNodes, chainNodeLabel, chainNodeKindLabel,
                     onChainDragStart, onChainDragOver, onChainDragLeave, onChainDrop, onChainDragEnd,
                     onCardDragStart, onCardDragOver, onCardDragLeave, onCardDrop, onCardDragEnd,
                     addToLapiModal, openAddToLapiModal, closeAddToLapiModal, confirmAddToLapi,

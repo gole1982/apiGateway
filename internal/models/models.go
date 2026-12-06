@@ -279,16 +279,42 @@ func (r *RAPIWithPlatform) SupportsAPIFormat(format string) bool {
 }
 
 type LAPI struct {
-	ID        int64     `json:"id"`
-	Alias     string    `json:"alias"`
-	Notes     string    `json:"notes"`
-	Vendor    string    `json:"vendor"`     // 厂商
-	Series    string    `json:"series"`     // 系列
-	ModelName string    `json:"model_name"` // 名 (legacy, values migrated into Suffix)
-	Version   string    `json:"version"`    // 版本
-	Suffix    string    `json:"suffix"`     // 后缀
-	Enabled   bool      `json:"enabled"`
+	ID        int64  `json:"id"`
+	Alias     string `json:"alias"`
+	Notes     string `json:"notes"`
+	Vendor    string `json:"vendor"`     // 厂商
+	Series    string `json:"series"`     // 系列
+	ModelName string `json:"model_name"` // 名 (legacy, values migrated into Suffix)
+	Version   string `json:"version"`    // 版本
+	Suffix    string `json:"suffix"`     // 后缀
+	Enabled   bool   `json:"enabled"`
+	// Source 区分接口的来历："auto" = 模型补全身份后自动生成/加入的接口
+	//（面板只允许调整调用节点顺序）；"custom" = 用户手工创建的自定义接口
+	//（可增删改调用链）。空串 = 历史行，读取时按四段身份回填
+	//（四段至少一段非空 → auto，否则 custom）。
+	Source    string    `json:"source"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// IdentityComplete 报告模型四段命名身份（vendor/series/version/suffix）是否
+// 全部补全。四段不全的模型在面板上标记为「未定义」；用户在定义属性弹窗
+// 补全并保存即清除标记，并自动挂入（或新建）按身份生成的接口。
+func IdentityComplete(vendor, series, version, suffix string) bool {
+	return strings.TrimSpace(vendor) != "" && strings.TrimSpace(series) != "" &&
+		strings.TrimSpace(version) != "" && strings.TrimSpace(suffix) != ""
+}
+
+// LAPIChainNode 是自定义接口（source=custom）的一个调用节点：平台、Key 或
+// 自生成接口（引用另一个 LAPI 的 alias）。模型节点仍以 rapi 行承载
+// （lapi_rapi_order），这里只存非模型节点。NodeKind: platform | key | lapi。
+type LAPIChainNode struct {
+	ID           int64  `json:"id"`
+	LAPIID       int64  `json:"lapi_id"`
+	NodeKind     string `json:"node_kind"` // platform | key | lapi
+	PlatformID   int64  `json:"platform_id"`
+	CredentialID int64  `json:"credential_id"`
+	LAPIAlias    string `json:"lapi_alias"`
+	OrderIndex   int    `json:"order_index"`
 }
 
 // ComputeModelName builds the unified display name from the four naming

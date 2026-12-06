@@ -290,6 +290,8 @@ func initAtPath(dbPath string) error {
 	// Migration: add notes column to rapi and lapi tables
 	instance.migrateAddRAPINotesColumn()
 	instance.migrateAddLAPINotesColumn()
+	// Migration: lapi.source（auto/custom）+ lapi_chain_node（自定义接口节点表）
+	instance.migrateAddLAPISourceColumn()
 	// Migration: add custom_headers column to platform table
 	instance.migrateAddPlatformCustomHeadersColumn()
 	// Migration: drop webpage-platform-related columns (webpage_domain, is_dynamic, push_secret,
@@ -1673,7 +1675,7 @@ func (db *DB) GetLAPIs() ([]models.LAPI, error) {
 	defer db.mu.RUnlock()
 
 	rows, err := db.conn.Query(`
-		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, created_at FROM lapi ORDER BY sort_order ASC, id ASC
+		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, COALESCE(source,'') AS source, created_at FROM lapi ORDER BY sort_order ASC, id ASC
 	`)
 	if err != nil {
 		return nil, err
@@ -1685,9 +1687,9 @@ func (db *DB) GetLAPIs() ([]models.LAPI, error) {
 		var u models.LAPI
 		var enabled int
 		var created sql.NullTime
-		var notesNull, vendorNull, seriesNull, nameNull, versionNull, suffixNull sql.NullString
+		var notesNull, vendorNull, seriesNull, nameNull, versionNull, suffixNull, sourceNull sql.NullString
 
-		err := rows.Scan(&u.ID, &u.Alias, &notesNull, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &created)
+		err := rows.Scan(&u.ID, &u.Alias, &notesNull, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &sourceNull, &created)
 		if err != nil {
 			return nil, err
 		}
@@ -1698,6 +1700,7 @@ func (db *DB) GetLAPIs() ([]models.LAPI, error) {
 		u.ModelName = nameNull.String
 		u.Version = versionNull.String
 		u.Suffix = suffixNull.String
+		u.Source = resolveLAPISource(sourceNull.String, vendorNull.String, seriesNull.String, versionNull.String, suffixNull.String)
 
 		if created.Valid {
 			u.CreatedAt = created.Time
@@ -1708,6 +1711,21 @@ func (db *DB) GetLAPIs() ([]models.LAPI, error) {
 	return lapis, nil
 }
 
+// resolveLAPISource 归一接口来历标记：显式 auto/custom 原样返回；空串
+// （未回填的历史行）按四段身份推断——任一段非空 = auto，全空 = custom。
+// 读取路径统一走这里，面板据此把接口分进两个标签。
+func resolveLAPISource(source, vendor, series, version, suffix string) string {
+	switch source {
+	case "auto", "custom":
+		return source
+	}
+	if strings.TrimSpace(vendor) != "" || strings.TrimSpace(series) != "" ||
+		strings.TrimSpace(version) != "" || strings.TrimSpace(suffix) != "" {
+		return "auto"
+	}
+	return "custom"
+}
+
 func (db *DB) GetLAPIByID(id int64) (*models.LAPI, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -1715,11 +1733,11 @@ func (db *DB) GetLAPIByID(id int64) (*models.LAPI, error) {
 	var u models.LAPI
 	var enabled int
 	var created sql.NullTime
-	var notesNull, vendorNull, seriesNull, nameNull, versionNull, suffixNull sql.NullString
+	var notesNull, vendorNull, seriesNull, nameNull, versionNull, suffixNull, sourceNull sql.NullString
 
 	err := db.conn.QueryRow(`
-		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, created_at FROM lapi WHERE id = ?
-	`, id).Scan(&u.ID, &u.Alias, &notesNull, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &created)
+		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, COALESCE(source,'') AS source, created_at FROM lapi WHERE id = ?
+	`, id).Scan(&u.ID, &u.Alias, &notesNull, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &sourceNull, &created)
 	if err != nil {
 		return nil, err
 	}
@@ -1730,6 +1748,7 @@ func (db *DB) GetLAPIByID(id int64) (*models.LAPI, error) {
 	u.ModelName = nameNull.String
 	u.Version = versionNull.String
 	u.Suffix = suffixNull.String
+	u.Source = resolveLAPISource(sourceNull.String, vendorNull.String, seriesNull.String, versionNull.String, suffixNull.String)
 	if created.Valid {
 		u.CreatedAt = created.Time
 	}
@@ -1742,12 +1761,12 @@ func (db *DB) GetLAPIByAlias(alias string) (*models.LAPI, error) {
 
 	var u models.LAPI
 	var enabled int
-	var notes, vendorNull, seriesNull, nameNull, versionNull, suffixNull sql.NullString
+	var notes, vendorNull, seriesNull, nameNull, versionNull, suffixNull, sourceNull sql.NullString
 	var created sql.NullTime
 
 	err := db.conn.QueryRow(`
-		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, created_at FROM lapi WHERE LOWER(alias) = LOWER(?)
-	`, alias).Scan(&u.ID, &u.Alias, &notes, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &created)
+		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, COALESCE(source,'') AS source, created_at FROM lapi WHERE LOWER(alias) = LOWER(?)
+	`, alias).Scan(&u.ID, &u.Alias, &notes, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &sourceNull, &created)
 	u.Enabled = enabled == 1
 
 	if err != nil {
@@ -1760,6 +1779,7 @@ func (db *DB) GetLAPIByAlias(alias string) (*models.LAPI, error) {
 	u.ModelName = nameNull.String
 	u.Version = versionNull.String
 	u.Suffix = suffixNull.String
+	u.Source = resolveLAPISource(sourceNull.String, vendorNull.String, seriesNull.String, versionNull.String, suffixNull.String)
 
 	if created.Valid {
 		u.CreatedAt = created.Time
@@ -1781,14 +1801,14 @@ func (db *DB) FindLAPIByModelIdentity(vendor, series, version, suffix string) (*
 
 	var u models.LAPI
 	var enabled int
-	var notes, vendorNull, seriesNull, nameNull, versionNull, suffixNull sql.NullString
+	var notes, vendorNull, seriesNull, nameNull, versionNull, suffixNull, sourceNull sql.NullString
 	var created sql.NullTime
 
 	err := db.conn.QueryRow(`
-		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, created_at FROM lapi
+		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, COALESCE(source,'') AS source, created_at FROM lapi
 		WHERE COALESCE(vendor,'') = ? AND COALESCE(series,'') = ? AND COALESCE(version,'') = ? AND COALESCE(suffix,'') = ?
 		LIMIT 1
-	`, vendor, series, version, suffix).Scan(&u.ID, &u.Alias, &notes, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &created)
+	`, vendor, series, version, suffix).Scan(&u.ID, &u.Alias, &notes, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &sourceNull, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		// 「没匹配到」是正常结果，不是错误：调用方（auto-map）要靠 nil 判断
 		// 该新建接口还是复用。返回 ErrNoRows 会让它把每次未命中都当成故障。
@@ -1805,6 +1825,7 @@ func (db *DB) FindLAPIByModelIdentity(vendor, series, version, suffix string) (*
 	u.ModelName = nameNull.String
 	u.Version = versionNull.String
 	u.Suffix = suffixNull.String
+	u.Source = resolveLAPISource(sourceNull.String, vendorNull.String, seriesNull.String, versionNull.String, suffixNull.String)
 	if created.Valid {
 		u.CreatedAt = created.Time
 	}
@@ -1820,8 +1841,8 @@ func (db *DB) CreateLAPI(u *models.LAPI) error {
 		enabledVal = 0
 	}
 	result, err := db.conn.Exec(`
-		INSERT INTO lapi (alias, notes, vendor, series, model_name, version, suffix, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, u.Alias, u.Notes, u.Vendor, u.Series, u.ModelName, u.Version, u.Suffix, enabledVal)
+		INSERT INTO lapi (alias, notes, vendor, series, model_name, version, suffix, enabled, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, u.Alias, u.Notes, u.Vendor, u.Series, u.ModelName, u.Version, u.Suffix, enabledVal, normalizeLAPISource(u.Source))
 
 	if err != nil {
 		return err
@@ -1835,6 +1856,15 @@ func (db *DB) CreateLAPI(u *models.LAPI) error {
 	return nil
 }
 
+// normalizeLAPISource 只允许 auto / custom 两个值入库；空串表示"不改动"。
+// 历史空串行由读取路径的 resolveLAPISource 推断，落库前统一归一。
+func normalizeLAPISource(src string) string {
+	if src == "auto" || src == "custom" {
+		return src
+	}
+	return ""
+}
+
 func (db *DB) UpdateLAPI(l *models.LAPI) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -1843,8 +1873,77 @@ func (db *DB) UpdateLAPI(l *models.LAPI) error {
 	if !l.Enabled {
 		enabledVal = 0
 	}
+	// source 为空时不覆盖既有值（PUT 全量回写可能不带它）。
+	if src := normalizeLAPISource(l.Source); src != "" {
+		_, err := db.conn.Exec("UPDATE lapi SET alias = ?, notes = ?, vendor = ?, series = ?, model_name = ?, version = ?, suffix = ?, enabled = ?, source = ? WHERE id = ?", l.Alias, l.Notes, l.Vendor, l.Series, l.ModelName, l.Version, l.Suffix, enabledVal, src, l.ID)
+		return err
+	}
 	_, err := db.conn.Exec("UPDATE lapi SET alias = ?, notes = ?, vendor = ?, series = ?, model_name = ?, version = ?, suffix = ?, enabled = ? WHERE id = ?", l.Alias, l.Notes, l.Vendor, l.Series, l.ModelName, l.Version, l.Suffix, enabledVal, l.ID)
 	return err
+}
+
+// SetLAPISource 只改接口的来历标记（auto/custom）。
+func (db *DB) SetLAPISource(id int64, source string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if source != "auto" && source != "custom" {
+		return fmt.Errorf("invalid lapi source %q", source)
+	}
+	_, err := db.conn.Exec(`UPDATE lapi SET source = ? WHERE id = ?`, source, id)
+	return err
+}
+
+// ============ LAPI Chain Nodes（自定义接口调用节点） ============
+
+// SetLAPIChainNodes 整体替换某接口的非模型调用节点（先删后插，与
+// SetLAPIRAPIOrder 同一模式）。只允许自定义接口写入。
+func (db *DB) SetLAPIChainNodes(lapiID int64, nodes []models.LAPIChainNode) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec("DELETE FROM lapi_chain_node WHERE lapi_id = ?", lapiID); err != nil {
+		return err
+	}
+	for i, n := range nodes {
+		if _, err := tx.Exec(`
+			INSERT INTO lapi_chain_node (lapi_id, node_kind, platform_id, credential_id, lapi_alias, order_index)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, lapiID, n.NodeKind, n.PlatformID, n.CredentialID, n.LAPIAlias, i); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetLAPIChainNodes 读回某接口的非模型调用节点（按顺序）。
+func (db *DB) GetLAPIChainNodes(lapiID int64) ([]models.LAPIChainNode, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	rows, err := db.conn.Query(`
+		SELECT id, lapi_id, node_kind, platform_id, credential_id, lapi_alias, order_index
+		FROM lapi_chain_node WHERE lapi_id = ? ORDER BY order_index ASC, id ASC
+	`, lapiID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]models.LAPIChainNode, 0)
+	for rows.Next() {
+		var n models.LAPIChainNode
+		if err := rows.Scan(&n.ID, &n.LAPIID, &n.NodeKind, &n.PlatformID, &n.CredentialID, &n.LAPIAlias, &n.OrderIndex); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }
 
 func (db *DB) DeleteLAPI(id int64) error {
@@ -2385,6 +2484,52 @@ func (db *DB) migrateAddLAPINotesColumn() {
 	if row.Scan(&count) == nil && count == 0 {
 		db.execMigrationDDL("migrateAddLAPINotesColumn/lapi.notes", `ALTER TABLE lapi ADD COLUMN notes TEXT NOT NULL DEFAULT ''`)
 	}
+}
+
+// migrateAddLAPISourceColumn adds lapi.source ("auto" | "custom") and creates
+// lapi_chain_node (custom-interface chain nodes: platform / key / lapi refs).
+//
+// 存量行按四段身份回填：任一段非空 = auto（模型补全身份后自动生成的接口），
+// 四段全空 = custom。显式写入的 source 不被覆盖（UPDATE 只动空串行）。
+// lapi_chain_node 是自定义接口专用节点表，自生成接口永远不写它；模型节点
+// 仍然走 lapi_rapi_order，这里只存非模型节点。Idempotent。
+func (db *DB) migrateAddLAPISourceColumn() {
+	var count int
+	row := db.conn.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('lapi') WHERE name='source'`)
+	if row.Scan(&count) == nil && count == 0 {
+		db.execMigrationDDL("migrateAddLAPISourceColumn/lapi.source", `ALTER TABLE lapi ADD COLUMN source TEXT NOT NULL DEFAULT ''`)
+		// 回填按四段身份推断。vendor/suffix 是后期迁移加的列，极老的库
+		// 可能还没有——逐列探测，缺哪段就跳过那段，绝不因缺列让整条
+		// UPDATE 失败（失败 = 存量行永远停在空串，读取端只能靠推断兜底）。
+		var idCols []string
+		for _, col := range []string{"vendor", "series", "version", "suffix"} {
+			var c int
+			if err := db.conn.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('lapi') WHERE name=?`, col).Scan(&c); err == nil && c > 0 {
+				idCols = append(idCols, "COALESCE("+col+",'') <> ''")
+			}
+		}
+		if len(idCols) > 0 {
+			cond := strings.Join(idCols, " OR ")
+			db.execMigrationDDL("migrateAddLAPISourceColumn/lapi.source backfill",
+				`UPDATE lapi SET source = 'auto' WHERE source = '' AND (`+cond+`)`)
+		}
+		db.execMigrationDDL("migrateAddLAPISourceColumn/lapi.source backfill custom",
+			`UPDATE lapi SET source = 'custom' WHERE source = ''`)
+	}
+	db.execMigrationDDL("migrateAddLAPISourceColumn/lapi_chain_node", `
+		CREATE TABLE IF NOT EXISTS lapi_chain_node (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			lapi_id INTEGER NOT NULL,
+			node_kind TEXT NOT NULL,
+			platform_id INTEGER NOT NULL DEFAULT 0,
+			credential_id INTEGER NOT NULL DEFAULT 0,
+			lapi_alias TEXT NOT NULL DEFAULT '',
+			order_index INTEGER NOT NULL DEFAULT 0,
+			FOREIGN KEY (lapi_id) REFERENCES lapi(id) ON DELETE CASCADE
+		)
+	`)
+	db.execMigrationDDL("migrateAddLAPISourceColumn/lapi_chain_node index",
+		`CREATE INDEX IF NOT EXISTS idx_lapi_chain_node_lapi ON lapi_chain_node(lapi_id)`)
 }
 
 // migrateAddModelIdentityColumns adds series, model_name, and version columns to both
