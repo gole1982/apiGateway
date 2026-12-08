@@ -29,9 +29,18 @@ import (
 //   - lapi          键 = alias（公开模型名，客户端契约，UNIQUE 保留）
 //   - 绑定          取代 rapi.key_ids CSV：(endpoint 自然键, token_hash, 限额, enabled)
 //
+// v3（2026-12-07，MUID 模型身份）：
+//   - rapi        新增 MUID 字段（m- 前缀 + 12 hex，全局唯一）；绑定与路由链
+//     引用模型改用 rapi_muid（替代 base_url+model 复合引用）。
+//     MUID 由端侧生成（撞号重新生成），中心只透传不生成。
+//   - lapi        新增 Source 字段（auto/custom）；custom（手工接口）**不进契约**
+//     ——导出/中心合并/落地全部过滤，手工接口仅各端侧本地生效。
+//   - 绑定/路由链 endpoint 引用改 rapi_muid；落地撞号（同 MUID 不同自然键）
+//     时端侧重新生成来者。
+//
 // 刻意不升版本号的旧契约（v1）已随本地自然键迁移失效：v1 用 name/alias 当业务键，
 // 而本地表早已去掉这两个 UNIQUE 约束，v1 的 upsert 会在同名/同别名时静默并行。
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 // Envelope 是中心 get_bundle RPC 的顶层返回。
 // version 与中心 config_meta.version 对应；p_version 相同时中心返回空体/null
@@ -72,11 +81,14 @@ type Credential struct {
 	IsFree          bool       `json:"is_free"`
 }
 
-// CredentialBinding —— 端点↔凭据绑定（自然键 (endpoint, token_hash)）。
-// 取代 v1 的 rapi.key_ids CSV；限额语义"跟凭据"（自然键迁移 §6.3）。
+// CredentialBinding —— 端点↔凭据绑定。
+// v2：自然键 (endpoint 自然键, token_hash)；取代 v1 的 rapi.key_ids CSV。
+// v3：端点引用优先 rapi_muid（非空时），base_url+model 保留作 v2 数据回退。
+// 限额语义"跟凭据"（自然键迁移 §6.3）。
 type CredentialBinding struct {
 	PlatformBaseURL string `json:"platform_base_url"`
 	Model           string `json:"model"`
+	RAPIMUID        string `json:"rapi_muid"`
 	TokenHash       string `json:"token_hash"`
 	RPMLimit        int    `json:"rpm_limit,omitempty"`
 	RPHLimit        int    `json:"rph_limit,omitempty"`
@@ -107,9 +119,14 @@ type Platform struct {
 // **业务键 = (PlatformBaseURL, Model)**；Alias 仅为显示名（本地表已无 UNIQUE 约束）。
 // 端点→凭据的绑定不再塞在本结构里（v1 的 key_ids CSV 已废除），
 // 改由 Bundle.Bindings 按自然键 (platform_base_url, model, token_hash) 承载。
+//
+// v3：MUID 是模型全局唯一 ID（端侧生成、中心透传），绑定与路由链对模型的
+// 引用改走 rapi_muid——平台换地址/模型改名不再切断引用。MUID 空 = v2 时代
+// 数据（中心未回填），消费端按 v2 口径回退到 (base_url, model)。
 type RAPI struct {
 	PlatformBaseURL  string `json:"platform_base_url"` // 业务键
 	Model            string `json:"model"`             // 业务键
+	MUID             string `json:"muid"`              // v3：模型全局唯一 ID
 	Alias            string `json:"alias"`             // 显示名
 	Enabled          bool   `json:"enabled"`
 	BaseCost         int    `json:"base_cost"`
@@ -134,6 +151,8 @@ type RAPI struct {
 }
 
 // LAPI —— 客户端模型接口定义（业务键 Alias = 公开模型名，客户端契约，UNIQUE 保留）。
+// v3：Source 恒为 "auto"——手工接口（custom）不进契约，导出/合并/落地全过滤，
+// 仅各端侧本地生效（需求：自动 LAPI 存中心，手工 LAPI 仅本地）。
 type LAPI struct {
 	Alias     string `json:"alias"`
 	Notes     string `json:"notes"`
@@ -143,13 +162,18 @@ type LAPI struct {
 	ModelName string `json:"model_name"`
 	Version   string `json:"version"`
 	Suffix    string `json:"suffix"`
+	Source    string `json:"source"`
 }
 
-// LAPIRapiOrder —— 路由链顺序（业务键 = (lapi 公开名, 端点自然键 base_url+model)）。
+// LAPIRapiOrder —— 路由链顺序。
+// v2 业务键 = (lapi 公开名, 端点自然键 base_url+model)；
+// v3 引用模型改用 RAPI.MUID（RAPI.MUID 非空时），端点自然键字段保留作回退
+// （中心未回填 MUID 的 v2 时代数据）。
 type LAPIRapiOrder struct {
 	LAPIAlias           string `json:"lapi_alias"`
 	RAPIPlatformBaseURL string `json:"rapi_platform_base_url"`
 	RAPIModel           string `json:"rapi_model"`
+	RAPIMUID            string `json:"rapi_muid"`
 	OrderIndex          int    `json:"order_index"`
 }
 
@@ -177,6 +201,8 @@ func Parse(data []byte) (*Envelope, error) {
 //
 // v2：全部按自然键校验——platform(base_url)、credential(token_hash)、
 // rapi(base_url, model)、lapi(alias)，绑定(endpoint 自然键, token_hash)。
+// v3：rapi 增加 MUID 唯一性校验（非空 MUID 不重）；绑定与路由链引用模型
+// 优先 rapi_muid，MUID 空回退端点自然键；lapi 拒绝 custom（手工接口不进契约）。
 func Validate(env *Envelope) error {
 	if env == nil {
 		return errors.New("bundle: nil envelope")
@@ -213,9 +239,10 @@ func Validate(env *Envelope) error {
 		}
 	}
 
-	// 端点：(platform.base_url, model) 作业务键
+	// 端点：(platform.base_url, model) 作业务键；MUID 非空时唯一
 	type epKey struct{ baseURL, model string }
 	epSet := make(map[epKey]struct{}, len(b.RAPIs))
+	muidSet := make(map[string]struct{}, len(b.RAPIs))
 	for _, r := range b.RAPIs {
 		bu := platformKey(r.PlatformBaseURL)
 		if _, ok := platSet[bu]; !ok {
@@ -229,35 +256,51 @@ func Validate(env *Envelope) error {
 			return fmt.Errorf("bundle: duplicate rapi (%s,%s)", bu, r.Model)
 		}
 		epSet[ek] = struct{}{}
+		if m := strings.TrimSpace(r.MUID); m != "" {
+			if _, dup := muidSet[m]; dup {
+				return fmt.Errorf("bundle: duplicate rapi muid %q", m)
+			}
+			muidSet[m] = struct{}{}
+		}
 	}
 
-	// 绑定：端点与 token_hash 都必须存在，(endpoint, token_hash) 不重
+	// 绑定：端点与 token_hash 都必须存在，(endpoint, token_hash) 不重。
+	// v3：端点引用优先 rapi_muid（必须存在于 muidSet），MUID 空回退自然键。
 	type bindKey struct {
 		ep        epKey
 		tokenHash string
 	}
 	bindSeen := make(map[bindKey]struct{}, len(b.Bindings))
 	for _, bd := range b.Bindings {
-		ek := epKey{platformKey(bd.PlatformBaseURL), bd.Model}
-		if _, ok := epSet[ek]; !ok {
-			return fmt.Errorf("bundle: binding references unknown endpoint (%s,%s)", bd.PlatformBaseURL, bd.Model)
+		if m := strings.TrimSpace(bd.RAPIMUID); m != "" {
+			if _, ok := muidSet[m]; !ok {
+				return fmt.Errorf("bundle: binding references unknown rapi muid %q", m)
+			}
+		} else {
+			ek := epKey{platformKey(bd.PlatformBaseURL), bd.Model}
+			if _, ok := epSet[ek]; !ok {
+				return fmt.Errorf("bundle: binding references unknown endpoint (%s,%s)", bd.PlatformBaseURL, bd.Model)
+			}
 		}
 		h := strings.TrimSpace(bd.TokenHash)
 		if _, ok := credSet[h]; !ok {
 			return fmt.Errorf("bundle: binding references unknown token_hash %q", h)
 		}
-		bk := bindKey{ek, h}
+		bk := bindKey{epKey{platformKey(bd.PlatformBaseURL), bd.Model}, h}
 		if _, dup := bindSeen[bk]; dup {
 			return fmt.Errorf("bundle: duplicate binding (%s,%s,%s)", bd.PlatformBaseURL, bd.Model, h)
 		}
 		bindSeen[bk] = struct{}{}
 	}
 
-	// lapi：alias = 公开模型名，UNIQUE 保留
+	// lapi：alias = 公开模型名，UNIQUE 保留；v3 拒绝 custom（手工接口不进契约）
 	lSet := make(map[string]struct{}, len(b.LAPIs))
 	for _, l := range b.LAPIs {
 		if strings.TrimSpace(l.Alias) == "" {
 			return errors.New("bundle: lapi with empty alias")
+		}
+		if l.Source == "custom" {
+			return fmt.Errorf("bundle: custom lapi %q must not appear in the bundle (手工接口仅本地)", l.Alias)
 		}
 		if _, dup := lSet[l.Alias]; dup {
 			return fmt.Errorf("bundle: duplicate lapi alias %q", l.Alias)
@@ -265,20 +308,30 @@ func Validate(env *Envelope) error {
 		lSet[l.Alias] = struct{}{}
 	}
 
-	// 路由链：(lapi 公开名, base_url, model) 四元组去重 + 引用存在
+	// 路由链：(lapi 公开名, 模型引用) 去重 + 引用存在。
+	// v3：模型引用优先 rapi_muid，MUID 空回退端点自然键。
 	type oKey struct {
-		lapi, baseURL, model string
+		lapi    string
+		muid    string
+		baseURL string
+		model   string
 	}
 	oSeen := make(map[oKey]struct{}, len(b.LAPIRapiOrder))
 	for _, o := range b.LAPIRapiOrder {
 		if _, ok := lSet[o.LAPIAlias]; !ok {
 			return fmt.Errorf("bundle: lapi_rapi_order references unknown lapi %q", o.LAPIAlias)
 		}
-		ek := epKey{platformKey(o.RAPIPlatformBaseURL), o.RAPIModel}
-		if _, ok := epSet[ek]; !ok {
-			return fmt.Errorf("bundle: lapi_rapi_order references unknown endpoint (%s,%s)", o.RAPIPlatformBaseURL, o.RAPIModel)
+		if m := strings.TrimSpace(o.RAPIMUID); m != "" {
+			if _, ok := muidSet[m]; !ok {
+				return fmt.Errorf("bundle: lapi_rapi_order references unknown rapi muid %q", m)
+			}
+		} else {
+			ek := epKey{platformKey(o.RAPIPlatformBaseURL), o.RAPIModel}
+			if _, ok := epSet[ek]; !ok {
+				return fmt.Errorf("bundle: lapi_rapi_order references unknown endpoint (%s,%s)", o.RAPIPlatformBaseURL, o.RAPIModel)
+			}
 		}
-		ok := oKey{o.LAPIAlias, ek.baseURL, ek.model}
+		ok := oKey{o.LAPIAlias, strings.TrimSpace(o.RAPIMUID), platformKey(o.RAPIPlatformBaseURL), o.RAPIModel}
 		if _, dup := oSeen[ok]; dup {
 			return fmt.Errorf("bundle: duplicate lapi_rapi_order (%s,%s,%s)", o.LAPIAlias, o.RAPIPlatformBaseURL, o.RAPIModel)
 		}

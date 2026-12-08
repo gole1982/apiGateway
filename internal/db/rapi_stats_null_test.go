@@ -1,6 +1,7 @@
 package db
 
 import (
+	"strconv"
 	"testing"
 
 	"gateway/internal/models"
@@ -31,9 +32,13 @@ func TestGetRAPIsForLAPIWithStatsIncludesNeverCalledRAPI(t *testing.T) {
 		t.Fatalf("CreateLAPI: %v", err)
 	}
 	for i, id := range []int64{called.ID, never.ID} {
+		muid := "m-test-" + strconv.FormatInt(id, 10)
+		if _, err := db.conn.Exec("UPDATE rapi SET muid = ? WHERE id = ?", muid, id); err != nil {
+			t.Fatalf("set muid: %v", err)
+		}
 		if _, err := db.conn.Exec(
-			"INSERT INTO lapi_rapi_order (lapi_id, rapi_id, order_index) VALUES (?, ?, ?)",
-			l.ID, id, i); err != nil {
+			"INSERT INTO lapi_rapi_order (lapi_id, rapi_id, rapi_muid, order_index) VALUES (?, ?, ?, ?)",
+			l.ID, id, muid, i); err != nil {
 			t.Fatalf("insert order: %v", err)
 		}
 	}
@@ -115,8 +120,8 @@ func TestGetRAPIsForLAPIWithStatsIsolatesPerLAPI(t *testing.T) {
 			t.Fatalf("CreateLAPI: %v", err)
 		}
 		if _, err := db.conn.Exec(
-			"INSERT INTO lapi_rapi_order (lapi_id, rapi_id, order_index) VALUES (?, ?, 0)",
-			l.ID, r.ID); err != nil {
+			"INSERT INTO lapi_rapi_order (lapi_id, rapi_id, rapi_muid, order_index) VALUES (?, ?, ?, 0)",
+			l.ID, r.ID, r.MUID); err != nil {
 			t.Fatalf("insert order: %v", err)
 		}
 	}

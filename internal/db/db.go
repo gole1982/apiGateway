@@ -344,6 +344,11 @@ func initAtPath(dbPath string) error {
 	// 不参与生效路径：网关读的是 rapi.key_ids，不读本表。
 	instance.migrateKeyModelProbe()
 
+	// Migration: MUID（模型全局唯一 ID，v3 契约业务键）。
+	// 必须排在 migrateNaturalKeys 之后：那条链会重建 rapi 表（rebuildRAPITx），
+	// 表重建只保留它自己列清单里的列，排在它前面的加列会被拆掉。
+	instance.migrateAddMUID()
+
 	// Migration: rapi 目录判定的冷却状态（见 catalog_state.go）。
 	instance.migrateCatalogState()
 
@@ -1230,7 +1235,7 @@ func (db *DB) GetRAPIs() ([]models.RAPIWithPlatform, error) {
 		SELECT r.id, r.alias, r.model, r.vendor, r.series, r.model_name, r.version, r.suffix, r.platform_id, r.enabled, r.available, r.unavailable_reason,
 		       r.base_cost, r.high_cost, r.rpm_limit, r.rph_limit, r.rpd_limit, r.tpm_limit, r.tph_limit, r.tpd_limit, r.time_period_rules, r.created_at, r.updated_at,
 		       p.name, p.base_url, p.token, p.last_token_fetch,
-		       0 AS order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints
+		       0 AS order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints, r.muid
 		FROM rapi r
 		LEFT JOIN platform p ON r.platform_id = p.id
 		ORDER BY r.sort_order ASC, r.id ASC
@@ -1245,7 +1250,7 @@ func (db *DB) GetRAPIByID(id int64) (*models.RAPIWithPlatform, error) {
 		SELECT r.id, r.alias, r.model, r.vendor, r.series, r.model_name, r.version, r.suffix, r.platform_id, r.enabled, r.available, r.unavailable_reason,
 		       r.base_cost, r.high_cost, r.rpm_limit, r.rph_limit, r.rpd_limit, r.tpm_limit, r.tph_limit, r.tpd_limit, r.time_period_rules, r.created_at, r.updated_at,
 		       p.name, p.base_url, p.token, p.last_token_fetch,
-		       0 AS order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints
+		       0 AS order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints, r.muid
 		FROM rapi r
 		LEFT JOIN platform p ON r.platform_id = p.id
 		WHERE r.id = ?
@@ -1273,17 +1278,18 @@ func (db *DB) queryRAPIsWithPlatform(query string, args ...interface{}) ([]model
 		var lastFetch, created, updated sql.NullTime
 		var pName, pURL, pToken sql.NullString
 		var vendor, series, modelName, version, suffix sql.NullString
-		var timePeriodRules, supportedFormats, customHeaders, keyIDs, unavailableReason, notes, platformCustomHeaders, source, platformSupportedFormats, platformFormatEndpoints sql.NullString
+		var timePeriodRules, supportedFormats, customHeaders, keyIDs, unavailableReason, notes, platformCustomHeaders, source, platformSupportedFormats, platformFormatEndpoints, muid sql.NullString
 
 		err := rows.Scan(&r.ID, &r.Alias, &r.Model, &vendor, &series, &modelName, &version, &suffix, &r.PlatformID, &rEnabled, &rAvailable, &unavailableReason,
 			&r.BaseCost, &r.HighCost, &r.RPMLimit, &r.RPHLimit, &r.RPDLimit, &r.TPMLimit, &r.TPHLimit, &r.TPDLimit, &timePeriodRules, &created, &updated,
-			&pName, &pURL, &pToken, &lastFetch, &r.OrderIndex, &supportedFormats, &customHeaders, &keyIDs, &notes, &source, &platformCustomHeaders, &platformSupportedFormats, &platformFormatEndpoints)
+			&pName, &pURL, &pToken, &lastFetch, &r.OrderIndex, &supportedFormats, &customHeaders, &keyIDs, &notes, &source, &platformCustomHeaders, &platformSupportedFormats, &platformFormatEndpoints, &muid)
 		if err != nil {
 			return nil, err
 		}
 
 		r.Enabled = rEnabled.Int64 != 0 // default to true if NULL
 		r.Available = rAvailable.Int64 != 0
+		r.MUID = muid.String
 		r.Vendor = vendor.String
 		r.Series = series.String
 		r.ModelName = modelName.String
@@ -1335,21 +1341,40 @@ func (db *DB) CreateRAPI(r *models.RAPI) error {
 		source = "manual"
 	}
 
+	// MUID：调用方没给就生成；给了但撞号（唯一索引）则重新生成。
+	// 48 bit 熵下碰撞概率可忽略，重试只是兜底（与"撞号重新生成"的需求口径一致）。
+	muid := strings.TrimSpace(r.MUID)
+	if muid == "" {
+		muid = models.NewMUID()
+	}
+
 	tx, err := db.conn.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	// key_ids 是绑定派生列：先占位空串，绑定物化后由 syncBindingsTx 重建。
-	result, err := tx.Exec(`
-		INSERT INTO rapi (alias, model, notes, vendor, series, model_name, version, suffix, platform_id, enabled, available, base_cost, high_cost, rpm_limit, rph_limit, rpd_limit, tpm_limit, tph_limit, tpd_limit, time_period_rules, supported_formats, custom_headers, key_ids, source)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
-	`, r.Alias, r.Model, r.Notes, r.Vendor, r.Series, r.ModelName, r.Version, r.Suffix, r.PlatformID, boolToInt(r.Enabled), boolToInt(r.Available), r.BaseCost, r.HighCost, r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit, r.TimePeriodRules, formats, r.CustomHeaders, source)
-
+	var result sql.Result
+	for attempt := 0; attempt < 5; attempt++ {
+		// key_ids 是绑定派生列：先占位空串，绑定物化后由 syncBindingsTx 重建。
+		result, err = tx.Exec(`
+			INSERT INTO rapi (alias, model, notes, vendor, series, model_name, version, suffix, platform_id, enabled, available, base_cost, high_cost, rpm_limit, rph_limit, rpd_limit, tpm_limit, tph_limit, tpd_limit, time_period_rules, supported_formats, custom_headers, key_ids, source, muid)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+		`, r.Alias, r.Model, r.Notes, r.Vendor, r.Series, r.ModelName, r.Version, r.Suffix, r.PlatformID, boolToInt(r.Enabled), boolToInt(r.Available), r.BaseCost, r.HighCost, r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit, r.TimePeriodRules, formats, r.CustomHeaders, source, muid)
+		if err == nil {
+			break
+		}
+		// 唯一索引撞号（idx_rapi_muid）：重新生成再来；其他错误直接返回。
+		if strings.Contains(err.Error(), "rapi.muid") && strings.Contains(err.Error(), "UNIQUE") {
+			muid = models.NewMUID()
+			continue
+		}
+		return err
+	}
 	if err != nil {
 		return err
 	}
+	r.MUID = muid
 
 	id, err := result.LastInsertId()
 	if err != nil {
@@ -1544,10 +1569,10 @@ func (db *DB) GetEnabledRAPIsForLAPI(lapiID int64) ([]models.RAPIWithPlatform, e
 		SELECT r.id, r.alias, r.model, r.vendor, r.series, r.model_name, r.version, r.suffix, r.platform_id, r.enabled, r.available, r.unavailable_reason,
 		       r.base_cost, r.high_cost, r.rpm_limit, r.rph_limit, r.rpd_limit, r.tpm_limit, r.tph_limit, r.tpd_limit, r.time_period_rules, r.created_at, r.updated_at,
 		       p.name, p.base_url, p.token, p.last_token_fetch,
-		       o.order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints
+		       o.order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints, r.muid
 		FROM rapi r
 		LEFT JOIN platform p ON r.platform_id = p.id
-		INNER JOIN lapi_rapi_order o ON r.id = o.rapi_id
+		INNER JOIN lapi_rapi_order o ON r.muid = o.rapi_muid AND o.rapi_muid <> ''
 		WHERE o.lapi_id = ? AND r.enabled = 1 AND r.available = 1 AND p.enabled = 1
 		ORDER BY o.order_index ASC
 	`, lapiID)
@@ -1660,7 +1685,7 @@ func (db *DB) GetRAPIsByPlatform(platformID int64) ([]models.RAPIWithPlatform, e
 		SELECT r.id, r.alias, r.model, r.vendor, r.series, r.model_name, r.version, r.suffix, r.platform_id, r.enabled, r.available, r.unavailable_reason,
 		       r.base_cost, r.high_cost, r.rpm_limit, r.rph_limit, r.rpd_limit, r.tpm_limit, r.tph_limit, r.tpd_limit, r.time_period_rules, r.created_at, r.updated_at,
 		       p.name, p.base_url, p.token, p.last_token_fetch,
-		       0 AS order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints
+		       0 AS order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints, r.muid
 		FROM rapi r
 		LEFT JOIN platform p ON r.platform_id = p.id
 		WHERE r.platform_id = ?
@@ -1981,10 +2006,10 @@ func (db *DB) GetRAPIsForLAPI(lapiID int64) ([]models.RAPIWithPlatform, error) {
 		SELECT r.id, r.alias, r.model, r.vendor, r.series, r.model_name, r.version, r.suffix, r.platform_id, r.enabled, r.available, r.unavailable_reason,
 		       r.base_cost, r.high_cost, r.rpm_limit, r.rph_limit, r.rpd_limit, r.tpm_limit, r.tph_limit, r.tpd_limit, r.time_period_rules, r.created_at, r.updated_at,
 		       p.name, p.base_url, p.token, p.last_token_fetch,
-		       o.order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints
+		       o.order_index, r.supported_formats, r.custom_headers, r.key_ids, r.notes, r.source, p.custom_headers, p.supported_formats, p.format_endpoints, r.muid
 		FROM rapi r
 		LEFT JOIN platform p ON r.platform_id = p.id
-		INNER JOIN lapi_rapi_order o ON r.id = o.rapi_id
+		INNER JOIN lapi_rapi_order o ON r.muid = o.rapi_muid AND o.rapi_muid <> ''
 		WHERE o.lapi_id = ?
 		ORDER BY o.order_index ASC
 	`, lapiID)
@@ -2000,17 +2025,32 @@ func (db *DB) SetLAPIRAPIOrder(lapiID int64, rapiIDs []int64) error {
 	}
 	defer tx.Rollback()
 
+	// MUID 解析：调用方给的是本地自增 id（面板/中心 Store 都是），路由链落库
+	// 存 MUID（v3 契约键）。查不到的 id 直接报错，不写悬空链。
+	muids := make([]string, 0, len(rapiIDs))
+	for _, rapiID := range rapiIDs {
+		var muid string
+		if err := tx.QueryRow(`SELECT muid FROM rapi WHERE id = ?`, rapiID).Scan(&muid); err != nil {
+			return fmt.Errorf("解析模型 MUID 失败 (rapi_id=%d): %w", rapiID, err)
+		}
+		if muid == "" {
+			return fmt.Errorf("模型 (rapi_id=%d) 缺少 MUID，无法写入路由链", rapiID)
+		}
+		muids = append(muids, muid)
+	}
+
 	// Delete existing mappings
 	_, err = tx.Exec("DELETE FROM lapi_rapi_order WHERE lapi_id = ?", lapiID)
 	if err != nil {
 		return err
 	}
 
-	// Insert new mappings
-	for i, rapiID := range rapiIDs {
+	// Insert new mappings（rapi_id 与 rapi_muid 同步写：前者供本地 FK 级联清理，
+	// 后者是契约/跨端引用键）
+	for i, muid := range muids {
 		_, err = tx.Exec(`
-			INSERT INTO lapi_rapi_order (lapi_id, rapi_id, order_index) VALUES (?, ?, ?)
-		`, lapiID, rapiID, i)
+			INSERT INTO lapi_rapi_order (lapi_id, rapi_id, rapi_muid, order_index) VALUES (?, ?, ?, ?)
+		`, lapiID, rapiIDs[i], muid, i)
 		if err != nil {
 			return err
 		}
@@ -2530,6 +2570,64 @@ func (db *DB) migrateAddLAPISourceColumn() {
 	`)
 	db.execMigrationDDL("migrateAddLAPISourceColumn/lapi_chain_node index",
 		`CREATE INDEX IF NOT EXISTS idx_lapi_chain_node_lapi ON lapi_chain_node(lapi_id)`)
+}
+
+// migrateAddMUID 给 rapi 加 muid（模型全局唯一 ID，v3 契约业务键），回填存量行，
+// 建唯一部分索引，并给 lapi_rapi_order 加 rapi_muid 列。
+//
+// 回填在 SQL 里做不到随机（SQLite 无随机函数），逐行 Go 生成；碰撞概率可忽略
+// （48 bit），但唯一索引兜底——回填时撞号会报错，下次启动重试不会卡死。
+// lapi_rapi_order 仍保留 rapi_id 列（本地 FK 级联清理要用），rapi_muid 是
+// 契约与跨端引用键；两列由写入路径同步维护。Idempotent。
+func (db *DB) migrateAddMUID() {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	// 1. rapi.muid 列（幂等）
+	var count int
+	row := db.conn.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rapi') WHERE name='muid'`)
+	if row.Scan(&count) == nil && count == 0 {
+		db.execMigrationDDL("migrateAddMUID/rapi.muid", `ALTER TABLE rapi ADD COLUMN muid TEXT NOT NULL DEFAULT ''`)
+	}
+
+	// 2. 回填：逐行生成（muid 必须全局唯一，不能复用）。
+	// 不挂在"列刚新建"分支里——任何原因留下的空 muid 行都要补上，
+	// 否则那些行永远拿不到身份（唯一索引是部分索引，空串合法但不可用）。
+	rows, err := db.conn.Query(`SELECT id FROM rapi WHERE muid = '' OR muid IS NULL`)
+	if err != nil {
+		slog.Error("[DB] migrateAddMUID: query rows for backfill", "component", "db", "error", err.Error())
+	} else {
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+		for _, id := range ids {
+			muid := models.NewMUID()
+			if _, err := db.conn.Exec(`UPDATE rapi SET muid = ? WHERE id = ?`, muid, id); err != nil {
+				slog.Error("[DB] migrateAddMUID: backfill row", "component", "db", "rapi_id", id, "error", err.Error())
+			}
+		}
+	}
+
+	// 3. 唯一索引（部分索引：空串不参与，兼容未回填完的中间态）
+	db.execMigrationDDL("migrateAddMUID/idx_rapi_muid",
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_rapi_muid ON rapi(muid) WHERE muid <> ''`)
+
+	// 4. lapi_rapi_order.rapi_muid 列 + 回填（同样无条件执行，幂等）
+	var ordCount int
+	row = db.conn.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('lapi_rapi_order') WHERE name='rapi_muid'`)
+	if row.Scan(&ordCount) == nil && ordCount == 0 {
+		db.execMigrationDDL("migrateAddMUID/lapi_rapi_order.rapi_muid",
+			`ALTER TABLE lapi_rapi_order ADD COLUMN rapi_muid TEXT NOT NULL DEFAULT ''`)
+	}
+	db.execMigrationDDL("migrateAddMUID/lapi_rapi_order.rapi_muid backfill",
+		`UPDATE lapi_rapi_order SET rapi_muid = (SELECT muid FROM rapi WHERE rapi.id = lapi_rapi_order.rapi_id) WHERE rapi_muid = ''`)
+	db.execMigrationDDL("migrateAddMUID/idx_lapi_rapi_muid",
+		`CREATE INDEX IF NOT EXISTS idx_lapi_rapi_muid ON lapi_rapi_order(rapi_muid)`)
 }
 
 // migrateAddModelIdentityColumns adds series, model_name, and version columns to both

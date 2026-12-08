@@ -195,9 +195,11 @@ func setupTestDB(t *testing.T) *DB {
 		t.Fatalf("natural-key migration: %v", err)
 	}
 
-	// lapi.source / lapi_chain_node 等收尾列由迁移链补齐（不重跑 initAtPath，
-	// 它会另开连接重建整套 schema）；直接调对应迁移，保持单连接。
+	// lapi.source / lapi_chain_node / rapi.muid / lapi_rapi_order.rapi_muid 等
+	// 收尾列由迁移链补齐（不重跑 initAtPath，它会另开连接重建整套 schema）；
+	// 直接调对应迁移，保持单连接。
 	instance.migrateAddLAPISourceColumn()
+	instance.migrateAddMUID()
 
 	t.Cleanup(func() {
 		conn.Close()
@@ -1230,7 +1232,8 @@ func TestGetEnabledRAPIsIgnoresPlatformAvailable(t *testing.T) {
 	// Create LAPI and link the RAPI via direct INSERT (no SetLAPIRAPIs helper exists).
 	l := &models.LAPI{Alias: "test-lapi"}
 	db.CreateLAPI(l)
-	if _, err := db.conn.Exec("INSERT INTO lapi_rapi_order (lapi_id, rapi_id, order_index) VALUES (?, ?, 0)", l.ID, r.ID); err != nil {
+	// v3：路由链按 MUID join，直插必须带上 rapi_muid（SetLAPIRAPIOrder 会写）。
+	if _, err := db.conn.Exec("INSERT INTO lapi_rapi_order (lapi_id, rapi_id, rapi_muid, order_index) VALUES (?, ?, ?, 0)", l.ID, r.ID, r.MUID); err != nil {
 		t.Fatalf("insert lapi_rapi_order: %v", err)
 	}
 
@@ -1287,7 +1290,7 @@ func TestRAPIKeyIDsRoundTrip(t *testing.T) {
 	if err := db.CreateLAPI(l); err != nil {
 		t.Fatalf("CreateLAPI: %v", err)
 	}
-	if _, err := db.conn.Exec("INSERT INTO lapi_rapi_order (lapi_id, rapi_id, order_index) VALUES (?, ?, 0)", l.ID, r.ID); err != nil {
+	if _, err := db.conn.Exec("INSERT INTO lapi_rapi_order (lapi_id, rapi_id, rapi_muid, order_index) VALUES (?, ?, ?, 0)", l.ID, r.ID, r.MUID); err != nil {
 		t.Fatalf("insert lapi_rapi_order: %v", err)
 	}
 	chain, err := db.GetEnabledRAPIsForLAPI(l.ID)

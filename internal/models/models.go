@@ -1,7 +1,9 @@
 package models
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"net/url"
@@ -41,6 +43,22 @@ func TokenHash(token string) string {
 	}
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])[:16]
+}
+
+// NewMUID 生成模型全局唯一 ID：m- 前缀 + 12 位 hex（48 bit 熵）。
+// v3 契约里它是 rapi 的业务键：本地唯一索引 idx_rapi_muid 保证唯一，
+// bundle 落地撞号（同 MUID 不同自然键）时调用方重新生成来者；
+// 生成后永不随改名/换平台变化。
+func NewMUID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand 失败极罕见（系统熵源故障）；退化到时间混合，
+		// 避免确定性 ID 在无熵环境里成规律。
+		var ts [6]byte
+		binary.LittleEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
+		copy(b[:], ts[:6])
+	}
+	return "m-" + hex.EncodeToString(b[:])
 }
 
 // IsAutoDiscovered 报告该端点是否由发现向导自动录入（source=auto_discover）。
@@ -194,7 +212,10 @@ type RAPI struct {
 	// model→key capability mapping: only these keys are eligible to serve the
 	// model, so key-pool health (KeysHardDead / PickAvailableKey) is judged per
 	// RAPI instead of per platform.
-	KeyIDs    string    `json:"key_ids,omitempty"`
+	KeyIDs string `json:"key_ids,omitempty"`
+	// MUID 是模型全局唯一 ID（m- 前缀 + 12 hex）：v3 契约的业务键，
+	// 生成后永不随改名/换平台变化。本地唯一索引 idx_rapi_muid 保证唯一。
+	MUID      string    `json:"muid"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 
@@ -243,6 +264,7 @@ type RAPIWithPlatform struct {
 	TimePeriodRules   string `json:"time_period_rules,omitempty"`
 	CustomHeaders     string `json:"custom_headers,omitempty"`
 	KeyIDs            string `json:"key_ids,omitempty"`
+	MUID              string `json:"muid"` // 模型全局唯一 ID（v3 契约业务键）
 	Source            string `json:"source"`
 	OrderIndex        int    `json:"order_index"` // from lapi_rapi_order, for sort tie-breaking
 

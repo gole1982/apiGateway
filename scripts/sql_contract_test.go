@@ -170,6 +170,12 @@ func TestSchemaV2BundleContractMatchesGoStructs(t *testing.T) {
 	addFields(bundle.LAPI{})
 	addFields(bundle.LAPIRapiOrder{})
 	addFields(bundle.CredentialBinding{})
+	// v2 契约测试只校验 v2 SQL：v3 新增键（muid / rapi_muid）在 v2 get_bundle
+	// 里本就不该出现，从允许集剔除，避免"结构体加了字段就把 v2 测试打红"的
+	// 误报。source 是 v2 已有的 rapi 字段（r.source），保留校验。
+	// v3 的对等校验在 TestSchemaV3BundleContractMatchesGoStructs。
+	delete(allowed, "muid")
+	delete(allowed, "rapi_muid")
 
 	// SQL 侧 jsonb_build_object 的键，形如 'foo', <expr>
 	body := raw
@@ -494,5 +500,97 @@ func TestSchemaV2Section7KeepsReadAndRPCForAnon(t *testing.T) {
 			t.Errorf("section 7 does not grant EXECUTE on %s to anon/authenticated; the "+
 				"proxy cannot fetch the bundle", fn)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v3 升级脚本（scripts/supabase_schema_v3.sql）
+// ---------------------------------------------------------------------------
+
+const v3SchemaFile = "supabase_schema_v3.sql"
+
+// v3 get_bundle 的每个键都必须能被 bundle 侧 json tag 接住（同 v2 契约测试），
+// 且 v3 新增键（muid / rapi_muid / source）必须真的发出去。
+func TestSchemaV3BundleContractMatchesGoStructs(t *testing.T) {
+	raw := read(t, v3SchemaFile)
+
+	allowed := map[string]bool{}
+	addFields := func(v any) {
+		tp := reflect.TypeOf(v)
+		for i := 0; i < tp.NumField(); i++ {
+			tag := tp.Field(i).Tag.Get("json")
+			name := strings.Split(tag, ",")[0]
+			if name == "" || name == "-" {
+				continue
+			}
+			allowed[name] = true
+		}
+	}
+	addFields(bundle.Envelope{})
+	addFields(bundle.Bundle{})
+	addFields(bundle.Platform{})
+	addFields(bundle.Credential{})
+	addFields(bundle.RAPI{})
+	addFields(bundle.LAPI{})
+	addFields(bundle.LAPIRapiOrder{})
+	addFields(bundle.CredentialBinding{})
+
+	body := raw
+	if i := strings.Index(body, "CREATE OR REPLACE FUNCTION get_bundle"); i >= 0 {
+		body = body[i:]
+	} else {
+		t.Fatal("get_bundle function not found in the v3 DDL")
+	}
+	keyRe := regexp.MustCompile(`'([a-z0-9_]+)'\s*,`)
+	seen := map[string]bool{}
+	for _, m := range keyRe.FindAllStringSubmatch(body, -1) {
+		key := m[1]
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if !allowed[key] {
+			t.Errorf("v3 get_bundle emits key %q which no bundle struct declares; "+
+				"DisallowUnknownFields will reject the whole payload", key)
+		}
+	}
+	for key := range allowed {
+		if !strings.Contains(body, "'"+key+"'") {
+			t.Errorf("bundle struct declares %q but v3 get_bundle never emits it; "+
+				"agents will read it as a zero value", key)
+		}
+	}
+}
+
+// v3 必须升级 schema_version 到 3，并带上 MUID 引用键。
+func TestSchemaV3BumpsVersionAndAddsMUID(t *testing.T) {
+	raw := read(t, v3SchemaFile)
+	if !strings.Contains(raw, "'schema_version', 3") {
+		t.Error("v3 get_bundle does not emit schema_version 3; agents will reject the payload")
+	}
+	for _, want := range []string{
+		"ALTER TABLE rapi ADD COLUMN IF NOT EXISTS muid",
+		"idx_rapi_muid",
+		"ALTER TABLE lapi ADD COLUMN IF NOT EXISTS source",
+		"ALTER TABLE lapi_rapi_order ADD COLUMN IF NOT EXISTS rapi_muid",
+		"'rapi_muid', r.muid",
+		"'muid', r.muid",
+		"'source', l.source",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("v3 script is missing required DDL/emit fragment: %q", want)
+		}
+	}
+}
+
+// v3 的 lapi 输出必须过滤 custom（手工接口仅本地生效）。
+func TestSchemaV3FiltersCustomLapis(t *testing.T) {
+	raw := read(t, v3SchemaFile)
+	body := raw
+	if i := strings.Index(body, "CREATE OR REPLACE FUNCTION get_bundle"); i >= 0 {
+		body = body[i:]
+	}
+	if !strings.Contains(body, "WHERE l.source <> 'custom'") {
+		t.Error("v3 get_bundle does not filter custom lapis; hand-made interfaces would leak to agents")
 	}
 }

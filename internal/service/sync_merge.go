@@ -23,6 +23,7 @@ package service
 
 import (
 	"reflect"
+	"strings"
 	"time"
 
 	"gateway/internal/bundle"
@@ -89,6 +90,10 @@ func credentialEqual(a, b bundle.Credential) bool {
 
 // MergeBundles 取 local 与 center 的并集（local 冲突胜出），返回合并包与摘要。
 // 两个输入都不修改；merged 与它们不共享底层数组（append 拷贝）。
+//
+// v3：rapi 同 MUID 即同一模型（自然键冲突但 MUID 相同 → 本地胜，MUID 保留）；
+// lapi_rapi_order 引用模型优先按 MUID 对齐；custom 接口不进合并（两边都不该有，
+// 防御性过滤：万一带了 custom 的旧中心包，直接丢弃，绝不写进本地）。
 func MergeBundles(local, center bundle.Bundle) (bundle.Bundle, MergeSummary) {
 	sum := MergeSummary{
 		MergedAt:   time.Now().Format(time.RFC3339),
@@ -145,23 +150,26 @@ func MergeBundles(local, center bundle.Bundle) (bundle.Bundle, MergeSummary) {
 		sum.FromCenter["credential"]++
 	}
 
-	// ---- rapi（键 = base_url + model）----
-	type epKey struct{ baseURL, model string }
-	ek := func(baseURL, model string) epKey { return epKey{baseURL, model} }
-	localRAPIs := make(map[epKey]bundle.RAPI, len(local.RAPIs))
+	// ---- rapi（v3：键 = MUID，非空时；空 MUID 回退 base_url + model）----
+	rapiKey := func(r bundle.RAPI) string {
+		if m := strings.TrimSpace(r.MUID); m != "" {
+			return "muid:" + m
+		}
+		return "ep:" + r.PlatformBaseURL + "#" + r.Model
+	}
+	localRAPIs := make(map[string]bundle.RAPI, len(local.RAPIs))
 	for _, r := range local.RAPIs {
-		localRAPIs[ek(r.PlatformBaseURL, r.Model)] = r
+		localRAPIs[rapiKey(r)] = r
 	}
 	for _, r := range local.RAPIs {
 		merged.RAPIs = append(merged.RAPIs, r)
-		if _, ok := indexRAPI(center.RAPIs, r.PlatformBaseURL, r.Model); !ok {
+		if _, ok := indexRAPIByKey(center.RAPIs, rapiKey(r)); !ok {
 			sum.KeptLocal["rapi"]++
 			sum.AddsToCenter = true
 		}
 	}
 	for _, r := range center.RAPIs {
-		k := ek(r.PlatformBaseURL, r.Model)
-		if lr, ok := localRAPIs[k]; ok {
+		if lr, ok := localRAPIs[rapiKey(r)]; ok {
 			if !reflect.DeepEqual(lr, r) {
 				sum.addConflict("rapi", r.PlatformBaseURL+"#"+r.Model)
 				sum.AddsToCenter = true
@@ -172,12 +180,20 @@ func MergeBundles(local, center bundle.Bundle) (bundle.Bundle, MergeSummary) {
 		sum.FromCenter["rapi"]++
 	}
 
-	// ---- lapi（键 = alias）----
+	// ---- lapi（键 = alias；v3：custom 不进合并——手工接口仅本地生效）----
+	// 本地 custom 接口在本地快照里本就不该出现（导出侧已过滤）；这里再挡一道
+	// 中心的 custom（防御：旧中心包/误推），并保留本地同名 auto 的本地胜规则。
 	localLAPIs := make(map[string]bundle.LAPI, len(local.LAPIs))
 	for _, l := range local.LAPIs {
+		if l.Source == "custom" {
+			continue
+		}
 		localLAPIs[l.Alias] = l
 	}
 	for _, l := range local.LAPIs {
+		if l.Source == "custom" {
+			continue
+		}
 		merged.LAPIs = append(merged.LAPIs, l)
 		if _, ok := indexLAPI(center.LAPIs, l.Alias); !ok {
 			sum.KeptLocal["lapi"]++
@@ -185,6 +201,9 @@ func MergeBundles(local, center bundle.Bundle) (bundle.Bundle, MergeSummary) {
 		}
 	}
 	for _, l := range center.LAPIs {
+		if l.Source == "custom" {
+			continue // 手工接口不进中心，也不落本地
+		}
 		if ll, ok := localLAPIs[l.Alias]; ok {
 			if !reflect.DeepEqual(ll, l) {
 				sum.addConflict("lapi", l.Alias)
@@ -196,7 +215,7 @@ func MergeBundles(local, center bundle.Bundle) (bundle.Bundle, MergeSummary) {
 		sum.FromCenter["lapi"]++
 	}
 
-	// ---- bindings（键 = base_url + model + token_hash）----
+	// ---- bindings（键 = base_url + model + token_hash；v3 附带 MUID 透传）----
 	type bindKey struct{ baseURL, model, hash string }
 	bk := func(baseURL, model, hash string) bindKey { return bindKey{baseURL, model, hash} }
 	localBinds := make(map[bindKey]bundle.CredentialBinding, len(local.Bindings))
@@ -223,22 +242,41 @@ func MergeBundles(local, center bundle.Bundle) (bundle.Bundle, MergeSummary) {
 		sum.FromCenter["endpoint_credential"]++
 	}
 
-	// ---- lapi_rapi_order（键 = lapi + base_url + model）----
-	type ordKey struct{ lapi, baseURL, model string }
-	okf := func(lapi, baseURL, model string) ordKey { return ordKey{lapi, baseURL, model} }
-	localOrders := make(map[ordKey]bundle.LAPIRapiOrder, len(local.LAPIRapiOrder))
+	// ---- lapi_rapi_order（v3：键 = lapi + MUID；MUID 空回退 lapi + base_url + model）----
+	// custom 接口的链不进合并（手工接口仅本地）
+	lapiCustom := make(map[string]struct{})
+	for _, l := range local.LAPIs {
+		if l.Source == "custom" {
+			lapiCustom[l.Alias] = struct{}{}
+		}
+	}
+	for _, l := range center.LAPIs {
+		if l.Source == "custom" {
+			lapiCustom[l.Alias] = struct{}{}
+		}
+	}
+	localOrders := make(map[string]bundle.LAPIRapiOrder, len(local.LAPIRapiOrder))
 	for _, o := range local.LAPIRapiOrder {
-		localOrders[okf(o.LAPIAlias, o.RAPIPlatformBaseURL, o.RAPIModel)] = o
+		if _, isCustom := lapiCustom[o.LAPIAlias]; isCustom {
+			continue
+		}
+		localOrders[orderMergeKey(o)] = o
 	}
 	for _, o := range local.LAPIRapiOrder {
+		if _, isCustom := lapiCustom[o.LAPIAlias]; isCustom {
+			continue
+		}
 		merged.LAPIRapiOrder = append(merged.LAPIRapiOrder, o)
-		if _, ok := indexOrder(center.LAPIRapiOrder, o.LAPIAlias, o.RAPIPlatformBaseURL, o.RAPIModel); !ok {
+		if _, ok := indexOrderByKey(center.LAPIRapiOrder, orderMergeKey(o)); !ok {
 			sum.KeptLocal["lapi_rapi_order"]++
 			sum.AddsToCenter = true
 		}
 	}
 	for _, o := range center.LAPIRapiOrder {
-		k := okf(o.LAPIAlias, o.RAPIPlatformBaseURL, o.RAPIModel)
+		if _, isCustom := lapiCustom[o.LAPIAlias]; isCustom {
+			continue
+		}
+		k := orderMergeKey(o)
 		if lo, ok := localOrders[k]; ok {
 			if !reflect.DeepEqual(lo, o) {
 				sum.addConflict("lapi_rapi_order", o.LAPIAlias+"#"+o.RAPIPlatformBaseURL+"#"+o.RAPIModel)
@@ -284,6 +322,24 @@ func indexCredential(cs []bundle.Credential, hash string) (bundle.Credential, bo
 	return bundle.Credential{}, false
 }
 
+// rapiMergeKey 是 v3 合并的 rapi 键：MUID 非空用 "muid:<MUID>"，否则回退
+// "ep:<base_url>#<model>"（中心未回填 MUID 的 v2 时代数据）。
+func rapiMergeKey(baseURL, model, muid string) string {
+	if m := strings.TrimSpace(muid); m != "" {
+		return "muid:" + m
+	}
+	return "ep:" + baseURL + "#" + model
+}
+
+func indexRAPIByKey(rs []bundle.RAPI, key string) (bundle.RAPI, bool) {
+	for _, r := range rs {
+		if rapiMergeKey(r.PlatformBaseURL, r.Model, r.MUID) == key {
+			return r, true
+		}
+	}
+	return bundle.RAPI{}, false
+}
+
 func indexRAPI(rs []bundle.RAPI, baseURL, model string) (bundle.RAPI, bool) {
 	for _, r := range rs {
 		if r.PlatformBaseURL == baseURL && r.Model == model {
@@ -309,6 +365,24 @@ func indexBinding(bs []bundle.CredentialBinding, baseURL, model, hash string) (b
 		}
 	}
 	return bundle.CredentialBinding{}, false
+}
+
+// orderMergeKey 是 v3 合并的路由链键：lapi + 模型引用（MUID 优先，空回退
+// base_url#model）。
+func orderMergeKey(o bundle.LAPIRapiOrder) string {
+	if m := strings.TrimSpace(o.RAPIMUID); m != "" {
+		return o.LAPIAlias + "|muid:" + m
+	}
+	return o.LAPIAlias + "|ep:" + o.RAPIPlatformBaseURL + "#" + o.RAPIModel
+}
+
+func indexOrderByKey(os []bundle.LAPIRapiOrder, key string) (bundle.LAPIRapiOrder, bool) {
+	for _, o := range os {
+		if orderMergeKey(o) == key {
+			return o, true
+		}
+	}
+	return bundle.LAPIRapiOrder{}, false
 }
 
 func indexOrder(os []bundle.LAPIRapiOrder, lapi, baseURL, model string) (bundle.LAPIRapiOrder, bool) {

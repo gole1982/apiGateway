@@ -200,3 +200,113 @@ func TestMergeBundles_TimestampTolerance(t *testing.T) {
 		t.Errorf("60s timestamp diff must be a conflict: %+v", sum2.Conflicts)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// v3：MUID 合并键 + custom 接口不进合并
+// ---------------------------------------------------------------------------
+
+func mkRAPIWithMUID(base, model, alias, muid string) bundle.RAPI {
+	r := mkRAPI(base, model, alias)
+	r.MUID = muid
+	return r
+}
+
+func mkLAPIWithSource(alias, source string) bundle.LAPI {
+	l := bundle.LAPI{Alias: alias, Enabled: true}
+	l.Source = source
+	return l
+}
+
+// 同 MUID = 同一模型：自然键不同但 MUID 相同 → 本地胜，不产生两条。
+func TestMergeBundles_RAPIByMUID(t *testing.T) {
+	local := bundle.Bundle{RAPIs: []bundle.RAPI{mkRAPIWithMUID("https://a", "gpt", "gpt", "m-111111111111")}}
+	center := bundle.Bundle{RAPIs: []bundle.RAPI{mkRAPIWithMUID("https://b-renamed", "gpt-v2", "gpt", "m-111111111111")}}
+	merged, sum := MergeBundles(local, center)
+	if len(merged.RAPIs) != 1 {
+		t.Fatalf("rapis = %d, want 1 (same MUID = same model)", len(merged.RAPIs))
+	}
+	if merged.RAPIs[0].PlatformBaseURL != "https://a" {
+		t.Errorf("winner = %q, want local https://a", merged.RAPIs[0].PlatformBaseURL)
+	}
+	if sum.FromCenter["rapi"] != 0 {
+		t.Errorf("FromCenter rapi = %d, want 0", sum.FromCenter["rapi"])
+	}
+	if len(sum.Conflicts) != 1 || sum.Conflicts[0].Table != "rapi" {
+		t.Errorf("conflicts = %+v, want one rapi conflict", sum.Conflicts)
+	}
+}
+
+// 无 MUID 的旧数据回退自然键合并（不回归 v2 行为）。
+func TestMergeBundles_RAPIFallbackNaturalKey(t *testing.T) {
+	local := bundle.Bundle{RAPIs: []bundle.RAPI{mkRAPI("https://a", "gpt", "gpt")}}
+	center := bundle.Bundle{RAPIs: []bundle.RAPI{mkRAPI("https://a", "gpt", "gpt-renamed")}}
+	merged, sum := MergeBundles(local, center)
+	if len(merged.RAPIs) != 1 {
+		t.Fatalf("rapis = %d, want 1", len(merged.RAPIs))
+	}
+	if merged.RAPIs[0].Alias != "gpt" {
+		t.Errorf("winner alias = %q, want local gpt", merged.RAPIs[0].Alias)
+	}
+	if len(sum.Conflicts) != 1 {
+		t.Errorf("conflicts = %+v, want one", sum.Conflicts)
+	}
+}
+
+// custom 接口（两边任一标记）的接口与路由链都不进合并结果。
+func TestMergeBundles_CustomLAPIExcluded(t *testing.T) {
+	local := bundle.Bundle{
+		LAPIs: []bundle.LAPI{
+			mkLAPIWithSource("auto-if", "auto"),
+			mkLAPIWithSource("custom-if", "custom"),
+		},
+		LAPIRapiOrder: []bundle.LAPIRapiOrder{
+			{LAPIAlias: "auto-if", RAPIPlatformBaseURL: "https://a", RAPIModel: "m", OrderIndex: 0},
+			{LAPIAlias: "custom-if", RAPIPlatformBaseURL: "https://a", RAPIModel: "m", OrderIndex: 0},
+		},
+	}
+	center := bundle.Bundle{
+		LAPIs: []bundle.LAPI{mkLAPIWithSource("center-if", "auto")},
+		LAPIRapiOrder: []bundle.LAPIRapiOrder{
+			{LAPIAlias: "center-if", RAPIPlatformBaseURL: "https://a", RAPIModel: "m", OrderIndex: 0},
+		},
+	}
+	merged, _ := MergeBundles(local, center)
+	for _, l := range merged.LAPIs {
+		if l.Alias == "custom-if" {
+			t.Fatal("custom lapi leaked into merged bundle")
+		}
+	}
+	for _, o := range merged.LAPIRapiOrder {
+		if o.LAPIAlias == "custom-if" {
+			t.Fatal("custom lapi chain leaked into merged bundle")
+		}
+	}
+	if len(merged.LAPIs) != 2 {
+		t.Errorf("lapis = %d, want 2 (auto-if + center-if)", len(merged.LAPIs))
+	}
+}
+
+// 路由链按 MUID 对齐：同 MUID 不同自然键 → 本地胜；不同 MUID → 并集。
+func TestMergeBundles_OrderKeyByMUID(t *testing.T) {
+	mkOrder := func(lapi, base, model, muid string, i int) bundle.LAPIRapiOrder {
+		return bundle.LAPIRapiOrder{LAPIAlias: lapi, RAPIPlatformBaseURL: base, RAPIModel: model, RAPIMUID: muid, OrderIndex: i}
+	}
+	local := bundle.Bundle{
+		LAPIs:         []bundle.LAPI{mkLAPIWithSource("if1", "auto")},
+		LAPIRapiOrder: []bundle.LAPIRapiOrder{mkOrder("if1", "https://a", "m1", "m-222222222222", 0)},
+	}
+	center := bundle.Bundle{
+		LAPIs: []bundle.LAPI{mkLAPIWithSource("if1", "auto")},
+		LAPIRapiOrder: []bundle.LAPIRapiOrder{
+			mkOrder("if1", "https://b", "m1-renamed", "m-222222222222", 0), // 同 MUID
+			mkOrder("if1", "https://c", "m2", "m-333333333333", 1),         // 不同 MUID
+		},
+	}
+	merged, _ := MergeBundles(local, center)
+	if len(merged.LAPIRapiOrder) != 2 {
+		t.Fatalf("orders = %d, want 2 (same-MUID dedup + different-MUID union)", len(merged.LAPIRapiOrder))
+	}
+	if merged.LAPIRapiOrder[0].RAPIPlatformBaseURL != "https://a" {
+		t.Errorf("same-MUID winner = %q, want local https://a", merged.LAPIRapiOrder[0].RAPIPlatformBaseURL)
+	}
+}

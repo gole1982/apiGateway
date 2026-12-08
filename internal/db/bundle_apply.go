@@ -10,6 +10,7 @@ import (
 
 	"gateway/internal/bundle"
 	"gateway/internal/crypto"
+	"gateway/internal/models"
 )
 
 // sync_state：代理的同步状态（单行 id=1）。设计 §5.4：
@@ -321,6 +322,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 
 	rapiSeen := make(map[epKey]struct{}, len(b.RAPIs))
 	rapiIDByEP := make(map[epKey]int64, len(b.RAPIs))
+	rapiIDByMUID := make(map[string]int64, len(b.RAPIs))
 	for _, r := range b.RAPIs {
 		pid, ok := platID[r.PlatformBaseURL]
 		if !ok {
@@ -337,29 +339,132 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 			localKeyIDs = strings.Join(parts, ",")
 		}
 
+		// v3：MUID 优先按 muid 找回本地行（中心→端侧的稳定身份）。
+		// 撞号（同 MUID 不同自然键已占本地另一行）→ 重新生成来者：
+		// MUID 是端侧生成的全局唯一 ID，冲突说明两端各自生成过，保身份、换号。
+		muid := strings.TrimSpace(r.MUID)
 		var id int64
-		err = tx.QueryRow(`SELECT id FROM rapi WHERE platform_id=? AND model=?`, pid, r.Model).Scan(&id)
-		switch {
-		case err == nil:
-			// model 是键，不更新它；alias 随中心覆盖为最新显示名
-			if _, err = tx.Exec(`UPDATE rapi SET
-					alias=?, enabled=?, available=1, unavailable_reason='',
-					base_cost=?, high_cost=?,
-					rpm_limit=?, rph_limit=?, rpd_limit=?, tpm_limit=?, tph_limit=?, tpd_limit=?,
-					time_period_rules=?, supported_formats=?, custom_headers=?,
-					source=?, series=?, model_name=?, version=?, vendor=?, suffix=?,
-					notes=?, sort_order=?, updated_at=?
-				WHERE id=?`,
-				r.Alias, b2i(r.Enabled),
-				r.BaseCost, r.HighCost,
-				r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
-				r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders,
-				r.Source, r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix,
-				r.Notes, r.SortOrder, now, id); err != nil {
-				return fmt.Errorf("update rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
+		var err error
+		if muid != "" {
+			err = tx.QueryRow(`SELECT id FROM rapi WHERE muid = ?`, muid).Scan(&id)
+			if err == nil {
+				// 命中的行自然键与中心不一致（平台换址/模型改名）：按中心覆盖
+				// 自然键字段，MUID 保持不变——这正是 MUID 存在的意义。
+				if _, err = tx.Exec(`UPDATE rapi SET
+						alias=?, model=?, platform_id=?, enabled=?, available=1, unavailable_reason='',
+						base_cost=?, high_cost=?,
+						rpm_limit=?, rph_limit=?, rpd_limit=?, tpm_limit=?, tph_limit=?, tpd_limit=?,
+						time_period_rules=?, supported_formats=?, custom_headers=?,
+						source=?, series=?, model_name=?, version=?, vendor=?, suffix=?,
+						notes=?, sort_order=?, updated_at=?
+					WHERE id=?`,
+					r.Alias, r.Model, pid, b2i(r.Enabled),
+					r.BaseCost, r.HighCost,
+					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
+					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders,
+					r.Source, r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix,
+					r.Notes, r.SortOrder, now, id); err != nil {
+					return fmt.Errorf("update rapi muid %s: %w", muid, err)
+				}
+				if _, err = tx.Exec(`UPDATE lapi_rapi_order SET rapi_muid = ? WHERE rapi_id = ?`, muid, id); err != nil {
+					return fmt.Errorf("touch lapi_rapi_order muid %s: %w", muid, err)
+				}
+				goto rapiBound
 			}
-		case errors.Is(err, sql.ErrNoRows):
-			res, err := tx.Exec(`INSERT INTO rapi
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("lookup rapi muid %s: %w", muid, err)
+			}
+			// MUID 未命中：先试自然键 (platform_id, model)。
+			// 自然键命中但 MUID 不同/为空 → 把中心 MUID 写进去（端侧生成，中心透传）；
+			// 自然键命中且本地已有别的 MUID → 中心 MUID 被本地占用？不会：muid 唯一索引
+			// 已保证不重。真正撞号 = 本地某行已用该 MUID 但自然键不同——上面第一段
+			// 已处理。走到这里说明本地无此 MUID，可安全写入。
+			err = tx.QueryRow(`SELECT id FROM rapi WHERE platform_id=? AND model=?`, pid, r.Model).Scan(&id)
+			if err == nil {
+				if _, err = tx.Exec(`UPDATE rapi SET
+						alias=?, enabled=?, available=1, unavailable_reason='',
+						base_cost=?, high_cost=?,
+						rpm_limit=?, rph_limit=?, rpd_limit=?, tpm_limit=?, tph_limit=?, tpd_limit=?,
+						time_period_rules=?, supported_formats=?, custom_headers=?,
+						source=?, series=?, model_name=?, version=?, vendor=?, suffix=?,
+						notes=?, sort_order=?, muid=?, updated_at=?
+					WHERE id=?`,
+					r.Alias, b2i(r.Enabled),
+					r.BaseCost, r.HighCost,
+					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
+					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders,
+					r.Source, r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix,
+					r.Notes, r.SortOrder, muid, now, id); err != nil {
+					return fmt.Errorf("update rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
+				}
+				goto rapiBound
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("lookup rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
+			}
+			// 全新行：带中心 MUID 插入；唯一索引撞号（极小概率，本地已生成同号）
+			// → 重新生成来者（保行、换号）。
+			for attempt := 0; attempt < 5; attempt++ {
+				res, ierr := tx.Exec(`INSERT INTO rapi
+						(alias, model, platform_id, enabled, available, unavailable_reason,
+						 base_cost, high_cost,
+						 rpm_limit, rph_limit, rpd_limit, tpm_limit, tph_limit, tpd_limit,
+						 time_period_rules, supported_formats, custom_headers, key_ids, source,
+						 series, model_name, version, vendor, suffix, notes, sort_order, muid,
+						 created_at, updated_at)
+					VALUES (?,?,?, ?,1,'',
+					        ?,?,
+					        ?,?,?,?,?,?,
+					        ?,?,?,
+					        ?,?,
+					        ?,?,?,?,?,
+					        ?,?,?,
+					        ?,?)`,
+					r.Alias, r.Model, pid, b2i(r.Enabled),
+					r.BaseCost, r.HighCost,
+					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
+					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders, localKeyIDs, r.Source,
+					r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix, r.Notes, r.SortOrder, muid,
+					now, now)
+				if ierr == nil {
+					if id, ierr = res.LastInsertId(); ierr != nil {
+						return fmt.Errorf("insert rapi (%s,%s): last id: %w", r.PlatformBaseURL, r.Model, ierr)
+					}
+					break
+				}
+				if strings.Contains(ierr.Error(), "rapi.muid") && strings.Contains(ierr.Error(), "UNIQUE") {
+					muid = models.NewMUID() // 撞号：重新生成来者
+					continue
+				}
+				return fmt.Errorf("insert rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, ierr)
+			}
+			if id == 0 {
+				return fmt.Errorf("insert rapi (%s,%s): muid collision retries exhausted", r.PlatformBaseURL, r.Model)
+			}
+		} else {
+			// v2 回退：无 MUID 的行按自然键 upsert（中心未回填 MUID 的旧数据）。
+			err = tx.QueryRow(`SELECT id FROM rapi WHERE platform_id=? AND model=?`, pid, r.Model).Scan(&id)
+			switch {
+			case err == nil:
+				// model 是键，不更新它；alias 随中心覆盖为最新显示名
+				if _, err = tx.Exec(`UPDATE rapi SET
+						alias=?, enabled=?, available=1, unavailable_reason='',
+						base_cost=?, high_cost=?,
+						rpm_limit=?, rph_limit=?, rpd_limit=?, tpm_limit=?, tph_limit=?, tpd_limit=?,
+						time_period_rules=?, supported_formats=?, custom_headers=?,
+						source=?, series=?, model_name=?, version=?, vendor=?, suffix=?,
+						notes=?, sort_order=?, updated_at=?
+					WHERE id=?`,
+					r.Alias, b2i(r.Enabled),
+					r.BaseCost, r.HighCost,
+					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
+					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders,
+					r.Source, r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix,
+					r.Notes, r.SortOrder, now, id); err != nil {
+					return fmt.Errorf("update rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
+				}
+			case errors.Is(err, sql.ErrNoRows):
+				res, ierr := tx.Exec(`INSERT INTO rapi
 						(alias, model, platform_id, enabled, available, unavailable_reason,
 						 base_cost, high_cost,
 						 rpm_limit, rph_limit, rpd_limit, tpm_limit, tph_limit, tpd_limit,
@@ -374,21 +479,23 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 					        ?,?,?,?,?,
 					        ?,?,
 					        ?,?)`,
-				r.Alias, r.Model, pid, b2i(r.Enabled),
-				r.BaseCost, r.HighCost,
-				r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
-				r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders, localKeyIDs, r.Source,
-				r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix, r.Notes, r.SortOrder,
-				now, now)
-			if err != nil {
-				return fmt.Errorf("insert rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
+					r.Alias, r.Model, pid, b2i(r.Enabled),
+					r.BaseCost, r.HighCost,
+					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
+					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders, localKeyIDs, r.Source,
+					r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix, r.Notes, r.SortOrder,
+					now, now)
+				if ierr != nil {
+					return fmt.Errorf("insert rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, ierr)
+				}
+				if id, ierr = res.LastInsertId(); ierr != nil {
+					return fmt.Errorf("insert rapi (%s,%s): last id: %w", r.PlatformBaseURL, r.Model, ierr)
+				}
+			default:
+				return fmt.Errorf("lookup rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
 			}
-			if id, err = res.LastInsertId(); err != nil {
-				return fmt.Errorf("insert rapi (%s,%s): last id: %w", r.PlatformBaseURL, r.Model, err)
-			}
-		default:
-			return fmt.Errorf("lookup rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
 		}
+	rapiBound:
 		// key_ids 派生列：按解析后的本地 credential id CSV 重建绑定并刷新投影。
 		if err := syncBindingsTx(tx, id, pid, localKeyIDs); err != nil {
 			return fmt.Errorf("rapi (%s,%s) sync bindings: %w", r.PlatformBaseURL, r.Model, err)
@@ -396,6 +503,9 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 		ek := epKey{r.PlatformBaseURL, r.Model}
 		rapiSeen[ek] = struct{}{}
 		rapiIDByEP[ek] = id
+		if m := strings.TrimSpace(r.MUID); m != "" {
+			rapiIDByMUID[m] = id
+		}
 	}
 
 	// 删除中心已不存在的 rapi（FK CASCADE 带走 metrics —— rapi 本身已不在中心，可接受）
@@ -426,6 +536,9 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 	}
 
 	// ---- 4. lapi：按 alias upsert ----
+	// v3：中心 bundle 只含 auto 接口（custom 已在导出/合并侧过滤）；本地已有的
+	// custom 同名接口不在中心包里，下面的"删除中心已不存在的 lapi"必须跳过它们，
+	// 否则手工接口会被每轮同步删掉。
 	lapiID := make(map[string]int64, len(b.LAPIs))
 	for _, l := range b.LAPIs {
 		var id int64
@@ -433,15 +546,15 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 		switch {
 		case err == nil:
 			if _, err = tx.Exec(`UPDATE lapi SET notes=?, enabled=?, vendor=?, series=?,
-					model_name=?, version=?, suffix=? WHERE id=?`,
+					model_name=?, version=?, suffix=?, source='auto' WHERE id=?`,
 				l.Notes, b2i(l.Enabled), l.Vendor, l.Series,
 				l.ModelName, l.Version, l.Suffix, id); err != nil {
 				return fmt.Errorf("update lapi %q: %w", l.Alias, err)
 			}
 		case errors.Is(err, sql.ErrNoRows):
-			res, err := tx.Exec(`INSERT INTO lapi (alias, notes, enabled, vendor, series, model_name, version, suffix, created_at)
-				VALUES (?,?,?,?,?,?,?,?,?)`,
-				l.Alias, l.Notes, b2i(l.Enabled), l.Vendor, l.Series, l.ModelName, l.Version, l.Suffix, now)
+			res, err := tx.Exec(`INSERT INTO lapi (alias, notes, enabled, vendor, series, model_name, version, suffix, source, created_at)
+				VALUES (?,?,?,?,?,?,?,?,?,?)`,
+				l.Alias, l.Notes, b2i(l.Enabled), l.Vendor, l.Series, l.ModelName, l.Version, l.Suffix, "auto", now)
 			if err != nil {
 				return fmt.Errorf("insert lapi %q: %w", l.Alias, err)
 			}
@@ -454,8 +567,9 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 		lapiID[l.Alias] = id
 	}
 
-	// 删除中心已不存在的 lapi（FK CASCADE 带走其 metrics —— lapi 已不在中心，可接受）
-	rows, err = tx.Query(`SELECT id, alias FROM lapi`)
+	// 删除中心已不存在的 lapi（FK CASCADE 带走其 metrics —— lapi 已不在中心，可接受）。
+	// 手工接口（source=custom）豁免：它们仅本地生效，中心从来没有也不该有。
+	rows, err = tx.Query(`SELECT id, alias FROM lapi WHERE COALESCE(source, '') <> 'custom'`)
 	if err != nil {
 		return fmt.Errorf("scan lapis: %w", err)
 	}
@@ -479,7 +593,9 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 	}
 
 	// ---- 5. lapi_rapi_order：全量 swap（本表无 metrics 关联，重插安全）----
-	if _, err = tx.Exec(`DELETE FROM lapi_rapi_order`); err != nil {
+	// v3：只 swap auto 接口的链；手工接口（custom）的链本地保留，不参与中心同步。
+	if _, err = tx.Exec(`DELETE FROM lapi_rapi_order
+		WHERE lapi_id IN (SELECT id FROM lapi WHERE COALESCE(source, '') <> 'custom')`); err != nil {
 		return fmt.Errorf("clear lapi_rapi_order: %w", err)
 	}
 	for _, o := range b.LAPIRapiOrder {
@@ -487,16 +603,27 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 		if !ok {
 			return fmt.Errorf("lapi_rapi_order: lapi %q missing (validate should have caught)", o.LAPIAlias)
 		}
-		// 反查 rapi 本地 id：端点自然键 (base_url, model) → id（映射已在本函数内建好）
-		ek := epKey{o.RAPIPlatformBaseURL, o.RAPIModel}
-		rpid, ok := rapiIDByEP[ek]
-		if !ok {
-			return fmt.Errorf("lapi_rapi_order: endpoint (%s,%s) missing (validate should have caught)",
-				o.RAPIPlatformBaseURL, o.RAPIModel)
+		// 反查 rapi 本地 id：v3 优先 MUID（映射已在本函数内建好），
+		// MUID 空回退端点自然键 (base_url, model) → id。
+		var rpid int64
+		if m := strings.TrimSpace(o.RAPIMUID); m != "" {
+			var found bool
+			rpid, found = rapiIDByMUID[m]
+			if !found {
+				return fmt.Errorf("lapi_rapi_order: rapi muid %q missing (validate should have caught)", m)
+			}
+		} else {
+			ek := epKey{o.RAPIPlatformBaseURL, o.RAPIModel}
+			var found bool
+			rpid, found = rapiIDByEP[ek]
+			if !found {
+				return fmt.Errorf("lapi_rapi_order: endpoint (%s,%s) missing (validate should have caught)",
+					o.RAPIPlatformBaseURL, o.RAPIModel)
+			}
 		}
-		if _, err = tx.Exec(`INSERT INTO lapi_rapi_order (lapi_id, rapi_id, order_index) VALUES (?,?,?)`,
-			lid, rpid, o.OrderIndex); err != nil {
-			return fmt.Errorf("insert lapi_rapi_order (%s,%s,%d): %w", o.LAPIAlias, ek, o.OrderIndex, err)
+		if _, err = tx.Exec(`INSERT INTO lapi_rapi_order (lapi_id, rapi_id, rapi_muid, order_index) VALUES (?,?,?,?)`,
+			lid, rpid, strings.TrimSpace(o.RAPIMUID), o.OrderIndex); err != nil {
+			return fmt.Errorf("insert lapi_rapi_order (%s,%s,%d): %w", o.LAPIAlias, o.RAPIMUID, o.OrderIndex, err)
 		}
 	}
 

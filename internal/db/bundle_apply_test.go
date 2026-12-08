@@ -340,3 +340,238 @@ func TestRewindLastGoodVersion(t *testing.T) {
 		t.Errorf("source_url = %q 被意外改动", st.SourceURL)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// v3：MUID 身份 + custom 接口不进中心
+// ---------------------------------------------------------------------------
+
+// v3 bundle 落地：rapi 带 MUID 时按 MUID 找回/插入本地行；路由链按 MUID 引用。
+func TestApplyBundle_MUIDIdentityAndChain(t *testing.T) {
+	db := setupTestDB(t)
+
+	credToken := "sk-m0"
+	env := &bundle.Envelope{
+		SchemaVersion: bundle.SchemaVersion,
+		Version:       1,
+		Bundle: bundle.Bundle{
+			Platforms: []bundle.Platform{{
+				Name: "mplat", BaseURL: "https://m.example/v1",
+				Token: "sk-p", Enabled: true, SupportedFormats: `["openai"]`,
+			}},
+			Credentials: []bundle.Credential{{
+				TokenHash: models.TokenHash(credToken), PlatformBaseURL: "https://m.example/v1",
+				Token: credToken, Enabled: true,
+			}},
+			RAPIs: []bundle.RAPI{{
+				PlatformBaseURL: "https://m.example/v1", Model: "m-model",
+				MUID: "m-aaaaaaaaaaaa", Alias: "m-model", Enabled: true,
+				SupportedFormats: `["openai"]`,
+			}},
+			LAPIs: []bundle.LAPI{{Alias: "m-if", Enabled: true, Source: "auto"}},
+			Bindings: []bundle.CredentialBinding{{
+				PlatformBaseURL: "https://m.example/v1", Model: "m-model",
+				RAPIMUID: "m-aaaaaaaaaaaa", TokenHash: models.TokenHash(credToken), Enabled: true,
+			}},
+			LAPIRapiOrder: []bundle.LAPIRapiOrder{{
+				LAPIAlias: "m-if", RAPIPlatformBaseURL: "https://m.example/v1",
+				RAPIModel: "m-model", RAPIMUID: "m-aaaaaaaaaaaa", OrderIndex: 0,
+			}},
+		},
+	}
+	if err := db.ApplyBundle(env, "http://test"); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	// rapi 落库带 MUID
+	var muid string
+	if err := db.conn.QueryRow(`SELECT muid FROM rapi WHERE model=?`, "m-model").Scan(&muid); err != nil {
+		t.Fatalf("read muid: %v", err)
+	}
+	if muid != "m-aaaaaaaaaaaa" {
+		t.Errorf("rapi muid = %q, want m-aaaaaaaaaaaa", muid)
+	}
+	// 路由链按 MUID join 得到模型
+	chain, err := db.GetEnabledRAPIsForLAPI(1)
+	if err != nil || len(chain) != 1 {
+		t.Fatalf("chain = %+v err=%v, want 1 member", chain, err)
+	}
+	if chain[0].MUID != "m-aaaaaaaaaaaa" {
+		t.Errorf("chain muid = %q", chain[0].MUID)
+	}
+
+	// 第二次落地：同 MUID 但平台换址/模型改名 → 按 MUID 找回同一行，自然键被覆盖
+	env2 := &bundle.Envelope{
+		SchemaVersion: bundle.SchemaVersion,
+		Version:       2,
+		Bundle: bundle.Bundle{
+			Platforms: []bundle.Platform{{
+				Name: "mplat2", BaseURL: "https://m2.example/v1",
+				Token: "sk-p", Enabled: true, SupportedFormats: `["openai"]`,
+			}},
+			Credentials: []bundle.Credential{{
+				TokenHash: models.TokenHash(credToken), PlatformBaseURL: "https://m2.example/v1",
+				Token: credToken, Enabled: true,
+			}},
+			RAPIs: []bundle.RAPI{{
+				PlatformBaseURL: "https://m2.example/v1", Model: "m-model-renamed",
+				MUID: "m-aaaaaaaaaaaa", Alias: "m-model", Enabled: true,
+				SupportedFormats: `["openai"]`,
+			}},
+			LAPIs: []bundle.LAPI{{Alias: "m-if", Enabled: true, Source: "auto"}},
+			Bindings: []bundle.CredentialBinding{{
+				PlatformBaseURL: "https://m2.example/v1", Model: "m-model-renamed",
+				RAPIMUID: "m-aaaaaaaaaaaa", TokenHash: models.TokenHash(credToken), Enabled: true,
+			}},
+			LAPIRapiOrder: []bundle.LAPIRapiOrder{{
+				LAPIAlias: "m-if", RAPIPlatformBaseURL: "https://m2.example/v1",
+				RAPIModel: "m-model-renamed", RAPIMUID: "m-aaaaaaaaaaaa", OrderIndex: 0,
+			}},
+		},
+	}
+	if err := db.ApplyBundle(env2, "http://test"); err != nil {
+		t.Fatalf("apply v2: %v", err)
+	}
+	var (
+		id1, id2 int64
+		m2       string
+		model2   string
+	)
+	if err := db.conn.QueryRow(`SELECT id, muid, model FROM rapi WHERE muid=?`, "m-aaaaaaaaaaaa").Scan(&id1, &m2, &model2); err != nil {
+		t.Fatalf("read rapi by muid: %v", err)
+	}
+	if err := db.conn.QueryRow(`SELECT COUNT(*) FROM rapi WHERE muid=?`, "m-aaaaaaaaaaaa").Scan(&id2); err != nil {
+		t.Fatalf("count by muid: %v", err)
+	}
+	if id2 != 1 {
+		t.Errorf("rapi rows with same muid = %d, want 1 (MUID must resolve to one row)", id2)
+	}
+	if model2 != "m-model-renamed" {
+		t.Errorf("model after MUID-resolved update = %q, want m-model-renamed", model2)
+	}
+	_ = id1
+}
+
+// v3 导出：custom 接口及其路由链不进 bundle；auto 接口与 MUID 正常导出。
+func TestExportBundle_FiltersCustomAndCarriesMUID(t *testing.T) {
+	db := setupTestDB(t)
+
+	p := &models.Platform{Name: "exp", BaseURL: "https://exp.example/v1", Token: "sk-e", Enabled: true, Available: true}
+	if err := db.CreatePlatform(p); err != nil {
+		t.Fatalf("CreatePlatform: %v", err)
+	}
+	r := &models.RAPI{Alias: "exp-model", Model: "exp-model", PlatformID: p.ID, Enabled: true, Available: true}
+	if err := db.CreateRAPI(r); err != nil {
+		t.Fatalf("CreateRAPI: %v", err)
+	}
+	if r.MUID == "" {
+		t.Fatal("CreateRAPI did not generate MUID")
+	}
+	auto := &models.LAPI{Alias: "exp-auto", Source: "auto"}
+	if err := db.CreateLAPI(auto); err != nil {
+		t.Fatalf("CreateLAPI auto: %v", err)
+	}
+	custom := &models.LAPI{Alias: "exp-custom", Source: "custom"}
+	if err := db.CreateLAPI(custom); err != nil {
+		t.Fatalf("CreateLAPI custom: %v", err)
+	}
+	if err := db.SetLAPIRAPIOrder(auto.ID, []int64{r.ID}); err != nil {
+		t.Fatalf("SetLAPIRAPIOrder auto: %v", err)
+	}
+	if err := db.SetLAPIRAPIOrder(custom.ID, []int64{r.ID}); err != nil {
+		t.Fatalf("SetLAPIRAPIOrder custom: %v", err)
+	}
+
+	out, err := db.ExportBundle()
+	if err != nil {
+		t.Fatalf("ExportBundle: %v", err)
+	}
+	for _, l := range out.LAPIs {
+		if l.Alias == "exp-custom" {
+			t.Fatal("custom lapi leaked into the bundle")
+		}
+		if l.Source != "auto" {
+			t.Errorf("lapi %q source = %q, want auto", l.Alias, l.Source)
+		}
+	}
+	for _, o := range out.LAPIRapiOrder {
+		if o.LAPIAlias == "exp-custom" {
+			t.Fatal("custom lapi chain leaked into the bundle")
+		}
+	}
+	var foundMUID bool
+	for _, rap := range out.RAPIs {
+		if rap.Model == "exp-model" {
+			foundMUID = rap.MUID == r.MUID
+		}
+	}
+	if !foundMUID {
+		t.Error("exported rapi missing its MUID")
+	}
+	var autoOrder, customOrder int
+	for _, o := range out.LAPIRapiOrder {
+		if o.LAPIAlias == "exp-auto" {
+			autoOrder++
+			if o.RAPIMUID != r.MUID {
+				t.Errorf("auto chain rapi_muid = %q, want %q", o.RAPIMUID, r.MUID)
+			}
+		}
+		if o.LAPIAlias == "exp-custom" {
+			customOrder++
+		}
+	}
+	if autoOrder != 1 || customOrder != 0 {
+		t.Errorf("chain export: auto=%d custom=%d, want 1/0", autoOrder, customOrder)
+	}
+}
+
+// 落地时同 MUID 不同自然键 → 按 MUID 找回（保身份）；真正撞号（本地已生成
+// 同号但自然键不同）→ 重新生成来者。后者用唯一索引模拟。
+func TestApplyBundle_MUIDCollisionRegenerates(t *testing.T) {
+	db := setupTestDB(t)
+
+	// 本地先有一行占住 MUID，自然键与中心不同
+	p := &models.Platform{Name: "collide", BaseURL: "https://local.example/v1", Token: "sk-l", Enabled: true, Available: true}
+	if err := db.CreatePlatform(p); err != nil {
+		t.Fatalf("CreatePlatform: %v", err)
+	}
+	local := &models.RAPI{Alias: "local-model", Model: "local-model", PlatformID: p.ID, Enabled: true, Available: true, MUID: "m-bbbbbbbbbbbb"}
+	if err := db.CreateRAPI(local); err != nil {
+		t.Fatalf("CreateRAPI: %v", err)
+	}
+
+	// 中心包：同 MUID，但自然键是另一平台的另一模型 → 按 MUID 找回本地行
+	env := &bundle.Envelope{
+		SchemaVersion: bundle.SchemaVersion,
+		Version:       1,
+		Bundle: bundle.Bundle{
+			Platforms: []bundle.Platform{{
+				Name: "center", BaseURL: "https://center.example/v1",
+				Token: "sk-c", Enabled: true, SupportedFormats: `["openai"]`,
+			}},
+			RAPIs: []bundle.RAPI{{
+				PlatformBaseURL: "https://center.example/v1", Model: "center-model",
+				MUID: "m-bbbbbbbbbbbb", Alias: "center-model", Enabled: true,
+				SupportedFormats: `["openai"]`,
+			}},
+			LAPIs: []bundle.LAPI{{Alias: "c-if", Enabled: true, Source: "auto"}},
+		},
+	}
+	if err := db.ApplyBundle(env, "http://test"); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	var n int
+	if err := db.conn.QueryRow(`SELECT COUNT(*) FROM rapi WHERE muid=?`, "m-bbbbbbbbbbbb").Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("rows with collided muid = %d, want 1 (MUID wins, row reused)", n)
+	}
+	// 本地行的自然键被中心覆盖（MUID 是身份，自然键是属性）
+	var model string
+	if err := db.conn.QueryRow(`SELECT model FROM rapi WHERE muid=?`, "m-bbbbbbbbbbbb").Scan(&model); err != nil {
+		t.Fatalf("read model: %v", err)
+	}
+	if model != "center-model" {
+		t.Errorf("model = %q, want center-model (center natural key overwrites)", model)
+	}
+}

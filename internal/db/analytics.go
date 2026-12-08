@@ -289,9 +289,10 @@ func (db *DB) GetClientUsage(since time.Time, limit int) ([]ClientUsage, error) 
 
 // LAPIRAPIOrder is a single lapi→rapi mapping row.
 type LAPIRAPIOrder struct {
-	LapiID int64 `json:"lapi_id"`
-	RAPIID int64 `json:"rapi_id"`
-	Order  int   `json:"order"`
+	LapiID   int64  `json:"lapi_id"`
+	RAPIID   int64  `json:"rapi_id"`
+	RAPIMUID string `json:"rapi_muid"`
+	Order    int    `json:"order"`
 }
 
 // GetAllLAPIRAPIOrders returns all lapi→rapi mappings in a single query.
@@ -300,7 +301,7 @@ func (db *DB) GetAllLAPIRAPIOrders() ([]LAPIRAPIOrder, error) {
 	defer db.mu.RUnlock()
 
 	rows, err := db.conn.Query(`
-		SELECT lapi_id, rapi_id, order_index
+		SELECT lapi_id, rapi_id, COALESCE(rapi_muid, ''), order_index
 		FROM lapi_rapi_order
 		ORDER BY lapi_id, order_index
 	`)
@@ -312,7 +313,7 @@ func (db *DB) GetAllLAPIRAPIOrders() ([]LAPIRAPIOrder, error) {
 	var orders []LAPIRAPIOrder
 	for rows.Next() {
 		var o LAPIRAPIOrder
-		if err := rows.Scan(&o.LapiID, &o.RAPIID, &o.Order); err != nil {
+		if err := rows.Scan(&o.LapiID, &o.RAPIID, &o.RAPIMUID, &o.Order); err != nil {
 			return nil, err
 		}
 		orders = append(orders, o)

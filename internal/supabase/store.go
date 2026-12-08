@@ -787,6 +787,7 @@ func rapiToWithPlatform(r models.RAPI) models.RAPIWithPlatform {
 		TPMLimit: r.TPMLimit, TPHLimit: r.TPHLimit, TPDLimit: r.TPDLimit,
 		SupportedFormats: r.SupportedFormats, TimePeriodRules: r.TimePeriodRules,
 		CustomHeaders: r.CustomHeaders, KeyIDs: r.KeyIDs, Source: r.Source,
+		MUID:      r.MUID,
 		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 	}
 }
@@ -838,7 +839,7 @@ func (s *Store) getRAPIByIDNoBindings(id int64) (*models.RAPIWithPlatform, error
 // endpoint_credential），带上会让 PostgREST 报未知列，故此处不出现。
 // 调用方需另行写绑定，见 replaceBindings。
 func rapiRow(r *models.RAPI) map[string]any {
-	return map[string]any{
+	row := map[string]any{
 		"platform_id": r.PlatformID, "alias": r.Alias, "model": r.Model,
 		"enabled": r.Enabled, "base_cost": r.BaseCost, "high_cost": r.HighCost,
 		"rpm_limit": r.RPMLimit, "rph_limit": r.RPHLimit, "rpd_limit": r.RPDLimit,
@@ -849,6 +850,12 @@ func rapiRow(r *models.RAPI) map[string]any {
 		"version": r.Version, "suffix": r.Suffix, "notes": r.Notes,
 		"updated_at": nowPtr(), // sort_order 只经 SetRAPISortOrder 改，模型无此字段
 	}
+	// v3：muid 是中心新增列；中心未升级（无此列）时 PostgREST 会拒整行，
+	// 所以只在有值时才带上——空值不带，旧中心不受影响。
+	if m := strings.TrimSpace(r.MUID); m != "" {
+		row["muid"] = m
+	}
+	return row
 }
 
 func (s *Store) CreateRAPI(r *models.RAPI) error {
@@ -947,7 +954,19 @@ func (s *Store) GetLAPIs() ([]models.LAPI, error) {
 	if err := s.call(http.MethodGet, tblLAPI, "select=*&order=id.asc", nil, &rows); err != nil {
 		return nil, err
 	}
-	return rows, nil
+	// v3：手工接口（custom）仅本地生效，中心不该有；防御性过滤——万一带了
+	// custom 的旧数据混进中心，面板也不展示、不参与任何中心侧编排。
+	out := make([]models.LAPI, 0, len(rows))
+	for _, l := range rows {
+		if l.Source == "custom" {
+			continue
+		}
+		if l.Source == "" {
+			l.Source = "auto" // 中心 lapi 只可能是自动接口
+		}
+		out = append(out, l)
+	}
+	return out, nil
 }
 
 func (s *Store) GetLAPIByID(id int64) (*models.LAPI, error) {
@@ -1102,14 +1121,34 @@ func (s *Store) GetRAPIsForLAPIWithStats(lapiID int64) ([]db.RAPIStat, error) {
 }
 
 // SetLAPIRAPIOrder：路由链整链替换（先删后插两步，单写者下可接受）。
+// v3：行里带 rapi_muid（中心 v3 列；中心未升级时无此列，PostgREST 会拒，
+// 所以先试带 muid，失败回退不带——保持与旧中心兼容）。
 func (s *Store) SetLAPIRAPIOrder(lapiID int64, rapiIDs []int64) error {
 	q := "lapi_id=eq." + strconv.FormatInt(lapiID, 10)
 	if err := s.call(http.MethodDelete, tblOrder, q, nil, nil); err != nil {
 		return err
 	}
+	// MUID 解析：中心 rapi 有 muid 列时一并写入；查不到（旧中心）就留空。
+	muids := make([]string, len(rapiIDs))
+	for i, rid := range rapiIDs {
+		if wp, err := s.getRAPIByIDNoBindings(rid); err == nil && wp != nil {
+			muids[i] = wp.MUID
+		}
+	}
 	for i, rid := range rapiIDs {
 		row := map[string]any{"lapi_id": lapiID, "rapi_id": rid, "order_index": i}
+		if muids[i] != "" {
+			row["rapi_muid"] = muids[i]
+		}
 		if err := s.call(http.MethodPost, tblOrder, "", row, nil); err != nil {
+			if muids[i] != "" && strings.Contains(err.Error(), "rapi_muid") {
+				// 旧中心无此列：去掉再试一次
+				delete(row, "rapi_muid")
+				if err2 := s.call(http.MethodPost, tblOrder, "", row, nil); err2 != nil {
+					return err2
+				}
+				continue
+			}
 			return err
 		}
 	}
@@ -1234,10 +1273,16 @@ func (s *Store) ReplaceAll(local LocalSnapshot) (map[string]int, error) {
 		}
 	}
 
-	// 6) lapi。
+	// 6) lapi。v3：手工接口（custom）仅本地生效，不推中心。
 	lapiMap := map[int64]int64{} // old id → new id
 	for i := range local.LAPIs {
 		l := local.LAPIs[i]
+		if l.Source == "custom" {
+			continue // 手工接口不进中心
+		}
+		if l.Source == "" {
+			l.Source = "auto"
+		}
 		var out []map[string]any
 		if err := s.call(http.MethodPost, tblLAPI, "", lapiRow(&l), &out); err != nil {
 			return nil, fmt.Errorf("insert lapi %q: %w", l.Alias, err)
@@ -1246,6 +1291,7 @@ func (s *Store) ReplaceAll(local LocalSnapshot) (map[string]int, error) {
 	}
 
 	// 7) lapi_rapi_order：remap lapi_id / rapi_id；悬空引用丢弃。
+	//    custom 接口的 lapiMap 里没有映射，天然被丢弃（手工链不上中心）。
 	for _, o := range local.Orders {
 		nl, okL := lapiMap[o.LapiID]
 		nr, okR := rapiMap[o.RAPIID]
@@ -1253,7 +1299,17 @@ func (s *Store) ReplaceAll(local LocalSnapshot) (map[string]int, error) {
 			continue
 		}
 		row := map[string]any{"lapi_id": nl, "rapi_id": nr, "order_index": o.Order}
+		if o.RAPIMUID != "" {
+			row["rapi_muid"] = o.RAPIMUID
+		}
 		if err := s.call(http.MethodPost, tblOrder, "", row, nil); err != nil {
+			if o.RAPIMUID != "" && strings.Contains(err.Error(), "rapi_muid") {
+				delete(row, "rapi_muid")
+				if err2 := s.call(http.MethodPost, tblOrder, "", row, nil); err2 != nil {
+					return nil, fmt.Errorf("insert order lapi=%d rapi=%d: %w", o.LapiID, o.RAPIID, err2)
+				}
+				continue
+			}
 			return nil, fmt.Errorf("insert order lapi=%d rapi=%d: %w", o.LapiID, o.RAPIID, err)
 		}
 	}
@@ -1303,6 +1359,7 @@ func rapiCore(wp models.RAPIWithPlatform) models.RAPI {
 		TPMLimit: wp.TPMLimit, TPHLimit: wp.TPHLimit, TPDLimit: wp.TPDLimit,
 		SupportedFormats: wp.SupportedFormats, TimePeriodRules: wp.TimePeriodRules,
 		CustomHeaders: wp.CustomHeaders, KeyIDs: wp.KeyIDs, Source: wp.Source,
+		MUID: wp.MUID,
 	}
 }
 

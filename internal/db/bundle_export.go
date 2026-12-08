@@ -118,13 +118,14 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 		r.base_cost, r.high_cost, r.rpm_limit, r.rph_limit, r.rpd_limit,
 		r.tpm_limit, r.tph_limit, r.tpd_limit, r.time_period_rules, r.supported_formats,
 		r.custom_headers, r.source, r.vendor, r.series, r.model_name, r.version,
-		r.suffix, r.notes, r.sort_order
+		r.suffix, r.notes, r.sort_order, COALESCE(r.muid, '')
 		FROM rapi r ORDER BY r.sort_order, r.id`)
 	if err != nil {
 		return nil, fmt.Errorf("export rapi: %w", err)
 	}
 	rapiBaseURL := make(map[int64]string) // rapi.id → platform.base_url
 	rapiModel := make(map[int64]string)   // rapi.id → model
+	rapiMUID := make(map[int64]string)    // rapi.id → muid（v3 契约引用键）
 	for rows.Next() {
 		var (
 			id, pid, enabled, sortOrder  int64
@@ -135,15 +136,16 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			source, vendor, series       string
 			modelName, version, suffix   string
 			notes                        string
+			muid                         string
 		)
 		if err := rows.Scan(&id, &pid, &alias, &model, &enabled, &baseCost, &highCost,
 			&rpm, &rph, &rpd, &tpm, &tph, &tpd, &rules, &formats, &hdrs, &source,
-			&vendor, &series, &modelName, &version, &suffix, &notes, &sortOrder); err != nil {
+			&vendor, &series, &modelName, &version, &suffix, &notes, &sortOrder, &muid); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("export rapi scan: %w", err)
 		}
 		out.RAPIs = append(out.RAPIs, bundle.RAPI{
-			PlatformBaseURL: platBaseURL[pid], Model: model, Alias: alias,
+			PlatformBaseURL: platBaseURL[pid], Model: model, MUID: muid, Alias: alias,
 			Enabled: enabled != 0, BaseCost: int(baseCost), HighCost: int(highCost),
 			RPMLimit: int(rpm), RPHLimit: int(rph), RPDLimit: int(rpd),
 			TPMLimit: int(tpm), TPHLimit: int(tph), TPDLimit: int(tpd),
@@ -153,6 +155,7 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 		})
 		rapiBaseURL[id] = platBaseURL[pid]
 		rapiModel[id] = model
+		rapiMUID[id] = muid
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -160,8 +163,10 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 	}
 
 	// ---- lapi ----
+	// v3：手工接口（source=custom）不进契约——仅各端侧本地生效。
+	// 空串（未回填的历史行）按四段身份推断：有身份 = auto（进契约）。
 	rows, err = db.conn.Query(`SELECT alias, notes, enabled, vendor, series, model_name,
-		version, suffix FROM lapi ORDER BY alias`)
+		version, suffix, COALESCE(source, '') FROM lapi ORDER BY alias`)
 	if err != nil {
 		return nil, fmt.Errorf("export lapi: %w", err)
 	}
@@ -172,14 +177,26 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			vendor, series     string
 			modelName, version string
 			suffix             string
+			source             string
 		)
-		if err := rows.Scan(&alias, &notes, &enabled, &vendor, &series, &modelName, &version, &suffix); err != nil {
+		if err := rows.Scan(&alias, &notes, &enabled, &vendor, &series, &modelName, &version, &suffix, &source); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("export lapi scan: %w", err)
+		}
+		if source == "" {
+			if vendor != "" || series != "" || modelName != "" || version != "" || suffix != "" {
+				source = "auto"
+			} else {
+				source = "custom"
+			}
+		}
+		if source == "custom" {
+			continue // 手工接口仅本地，不进 bundle
 		}
 		out.LAPIs = append(out.LAPIs, bundle.LAPI{
 			Alias: alias, Notes: notes, Enabled: enabled != 0, Vendor: vendor,
 			Series: series, ModelName: modelName, Version: version, Suffix: suffix,
+			Source: source,
 		})
 	}
 	rows.Close()
@@ -190,6 +207,7 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 	// ---- bindings（endpoint_credential 真实行）----
 	// 只导出确实存在的绑定行；某端点一条都没有 = 该平台全部凭据（消费端按缺省处理），
 	// 因此**不能**为"全绑定"显式展开成 N 行——那会让中心数据随凭据增删而抖动。
+	// v3：绑定条目带 rapi_muid（模型引用键）；MUID 空的行回退自然键。
 	rows, err = db.conn.Query(`SELECT ec.rapi_id, ec.credential_id, ec.rpm_limit, ec.rph_limit,
 		ec.rpd_limit, ec.tpm_limit, ec.tph_limit, ec.tpd_limit, ec.enabled
 		FROM endpoint_credential ec
@@ -217,7 +235,7 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			continue
 		}
 		out.Bindings = append(out.Bindings, bundle.CredentialBinding{
-			PlatformBaseURL: baseURL, Model: model, TokenHash: hash,
+			PlatformBaseURL: baseURL, Model: model, RAPIMUID: rapiMUID[rapiID], TokenHash: hash,
 			RPMLimit: int(rpm), RPHLimit: int(rph), RPDLimit: int(rpd),
 			TPMLimit: int(tpm), TPHLimit: int(tph), TPDLimit: int(tpd),
 			Enabled: enabled != 0,
@@ -229,11 +247,13 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 	}
 
 	// ---- lapi_rapi_order（按 lapi 分组、order_index 升序）----
-	rows, err = db.conn.Query(`SELECT l.alias, p.base_url, r.model, o.order_index
+	// v3：手工接口（custom）的链不进契约；模型引用带 rapi_muid。
+	rows, err = db.conn.Query(`SELECT l.alias, p.base_url, r.model, COALESCE(r.muid, ''), o.order_index
 		FROM lapi_rapi_order o
 		JOIN lapi l ON l.id = o.lapi_id
 		JOIN rapi r ON r.id = o.rapi_id
 		JOIN platform p ON p.id = r.platform_id
+		WHERE COALESCE(l.source, '') <> 'custom'
 		ORDER BY l.alias, o.order_index`)
 	if err != nil {
 		return nil, fmt.Errorf("export lapi_rapi_order: %w", err)
@@ -242,14 +262,15 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 		var (
 			orderIndex            int64
 			alias, baseURL, model string
+			muid                  string
 		)
-		if err := rows.Scan(&alias, &baseURL, &model, &orderIndex); err != nil {
+		if err := rows.Scan(&alias, &baseURL, &model, &muid, &orderIndex); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("export lapi_rapi_order scan: %w", err)
 		}
 		out.LAPIRapiOrder = append(out.LAPIRapiOrder, bundle.LAPIRapiOrder{
 			LAPIAlias: alias, RAPIPlatformBaseURL: baseURL, RAPIModel: model,
-			OrderIndex: int(orderIndex),
+			RAPIMUID: muid, OrderIndex: int(orderIndex),
 		})
 	}
 	rows.Close()
