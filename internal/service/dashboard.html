@@ -2105,7 +2105,7 @@
                     <span v-if="updateInfo.update_available" style="position:absolute;top:-2px;right:-2px;width:8px;height:8px;border-radius:50%;background:#e5484d;border:1.5px solid var(--bg-card);animation:pulse 1.5s ease-in-out infinite;"></span>
                 </div>
                 <!-- 更新弹窗（仅本地直运） -->
-                <div v-if="updateInfo.update_mode !== 'container' && updatePanelOpen" class="update-panel-overlay" @click.self="updatePanelOpen = false">
+                <div v-if="updateInfo.update_mode !== 'container' && updatePanelOpen" class="update-panel-overlay" v-close-on-backdrop="updatePanelOpen = false">
                     <div class="update-panel">
                         <div class="update-panel-header">
                             <span v-if="updateInfo.updating" style="color:var(--color-primary);">⏳ 正在更新...</span>
@@ -3680,7 +3680,7 @@
 
             <!-- MODALS -->
             <!-- 1. PLATFORM EDIT MODAL -->
-            <div v-if="platformModal.show" class="modal-overlay" @click.self="closePlatformModal">
+            <div v-if="platformModal.show" class="modal-overlay" v-close-on-backdrop="closePlatformModal">
                 <div class="modal-container" style="max-width:700px;">
                     <div class="modal-header">
                         <h3>{{ platformModal.item ? '修改平台配置' : '添加平台' }}</h3>
@@ -3758,7 +3758,7 @@
                  the platform edit modal's "管理密钥" button now jumps there. -->
 
             <!-- 1c. KEY ADD/EDIT MODAL (密钥管理 tab) -->
-            <div v-if="keyModal.show" class="modal-overlay" @click.self="closeKeyModal">
+            <div v-if="keyModal.show" class="modal-overlay" v-close-on-backdrop="closeKeyModal">
                 <div class="modal-container">
                     <div class="modal-header">
                         <h3>{{ keyModal.item ? '修改密钥属性' : '添加密钥' }}</h3>
@@ -3813,7 +3813,7 @@
             </div>
 
             <!-- 2. RAPI EDIT MODAL -->
-            <div v-if="rapiModal.show" class="modal-overlay" @click.self="closeRapiModal">
+            <div v-if="rapiModal.show" class="modal-overlay" v-close-on-backdrop="closeRapiModal">
                 <div class="modal-container">
                     <div class="modal-header">
                         <h3>{{ rapiModal.item ? '修改模型配置' : '添加上游模型' }}</h3>
@@ -3913,7 +3913,7 @@
             </div>
 
             <!-- 2b. RAPI CUSTOM HEADERS MODAL (kept for backwards compat but no longer shown from cards) -->
-            <div v-if="headersModal.show" class="modal-overlay" @click.self="closeHeadersModal">
+            <div v-if="headersModal.show" class="modal-overlay" v-close-on-backdrop="closeHeadersModal">
                 <div class="modal-container" style="max-width:680px;">
                     <div class="modal-header">
                         <h3>自定义 HTTP Headers — {{ headersModal.rapi ? rapiDisplayName(headersModal.rapi) : '' }}</h3>
@@ -3966,7 +3966,7 @@
             </div>
 
             <!-- 3. RAPI IMPORT WIZARD MODAL -->
-            <div v-if="importWizard.show" class="modal-overlay" @click.self="closeImportWizard">
+            <div v-if="importWizard.show" class="modal-overlay" v-close-on-backdrop="closeImportWizard">
                 <div class="modal-container" style="max-width: 900px;">
                     <div class="modal-header">
                         <h3>模型发现: 自动导入 [{{ importWizard.platform?.name }}] 模型列表</h3>
@@ -4103,7 +4103,7 @@
             </div>
 
             <!-- 4. LAPI ROUTING ORCHESTRATION CHAIN MODAL -->
-            <div v-if="lapiRoutesModal.show" class="modal-overlay" @click.self="closeLapiRoutesModal">
+            <div v-if="lapiRoutesModal.show" class="modal-overlay" v-close-on-backdrop="closeLapiRoutesModal">
                 <div class="modal-container" style="max-width: 650px;">
                     <div class="modal-header">
                         <h3>⛓️ 编排路由链: 接口 {{ lapiRoutesModal.lapi?.alias }}</h3>
@@ -4175,7 +4175,7 @@
             </div>
 
             <!-- 4a2. CUSTOM INTERFACE CHAIN NODES MODAL（平台 / Key / 自生成接口引用） -->
-            <div v-if="lapiNodesModal.show" class="modal-overlay" @click.self="closeLapiNodesModal">
+            <div v-if="lapiNodesModal.show" class="modal-overlay" v-close-on-backdrop="closeLapiNodesModal">
                 <div class="modal-container" style="max-width: 650px;">
                     <div class="modal-header">
                         <h3>⛓️ 调用节点: 自定义接口 {{ lapiNodesModal.lapi?.alias }}</h3>
@@ -4239,7 +4239,7 @@
             </div>
 
             <!-- 4b. ADD-TO-LAPI QUICK MODAL -->
-            <div v-if="addToLapiModal.show" class="modal-overlay" @click.self="closeAddToLapiModal">
+            <div v-if="addToLapiModal.show" class="modal-overlay" v-close-on-backdrop="closeAddToLapiModal">
                 <div class="modal-container" style="max-width:440px;">
                     <div class="modal-header">
                         <h3>添加到 LAPI 路由链</h3>
@@ -4271,7 +4271,7 @@
             </div>
 
             <!-- 5. LAPI CREATE/EDIT SETTINGS MODAL -->
-            <div v-if="lapiModal.show" class="modal-overlay" @click.self="closeLapiModal">
+            <div v-if="lapiModal.show" class="modal-overlay" v-close-on-backdrop="closeLapiModal">
                 <div class="modal-container">
                     <div class="modal-header">
                         <h3>{{ lapiModal.item ? '修改本地接口' : (lapiModal.fromRapiId ? '从模型新建本地接口 (LAPI)' : '新建本地接口 (LAPI)') }}</h3>
@@ -4323,7 +4323,7 @@
         </div><!-- /content-row -->
 
         <!-- TOKEN PEEK MODAL -->
-        <div v-if="peekModal.show" class="modal-overlay" @click.self="closePeekModal">
+        <div v-if="peekModal.show" class="modal-overlay" v-close-on-backdrop="closePeekModal">
             <div class="modal-container" style="max-width:520px;">
                 <div class="modal-header">
                     <h3>🔍 当前令牌 — {{ peekModal.platform?.name }}</h3>
@@ -8611,6 +8611,37 @@
             }
         });
         app.component('usage-panel', UsagePanel);
+
+        // v-close-on-backdrop：点遮罩空白处关闭弹窗。
+        //
+        // 不能用 @click.self：浏览器在 mousedown 与 mouseup 落在不同元素时，会把
+        // click 派发到两者的最近公共祖先。用户在输入框里从右往左拖选文字、拖出
+        // 输入框边界后在遮罩上松手，click 就落在遮罩上且 target === currentTarget，
+        // @click.self 判定成立 → 弹窗关闭、已填内容全丢。这正是"偶尔后退、
+        // 所有操作丢失"的成因（只有拖出边界才会触发，所以是"偶尔"）。
+        //
+        // 正确语义：按下和松开都必须发生在遮罩本身（而不是它的子元素）上才关闭。
+        // 在输入框内按下 → 无论在哪里松手都不关。
+        app.directive('close-on-backdrop', {
+            mounted(el, binding) {
+                let downOnBackdrop = false;
+                const onDown = (e) => { downOnBackdrop = (e.target === el); };
+                const onClick = (e) => {
+                    const shouldClose = e.target === el && downOnBackdrop;
+                    downOnBackdrop = false;
+                    if (shouldClose && typeof binding.value === 'function') binding.value(e);
+                };
+                el.__backdropDown = onDown;
+                el.__backdropClick = onClick;
+                el.addEventListener('mousedown', onDown, true);
+                el.addEventListener('click', onClick);
+            },
+            unmounted(el) {
+                if (el.__backdropDown) el.removeEventListener('mousedown', el.__backdropDown, true);
+                if (el.__backdropClick) el.removeEventListener('click', el.__backdropClick);
+            },
+        });
+
         app.mount('#app');
     </script>
 </body>
