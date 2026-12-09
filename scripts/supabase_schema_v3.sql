@@ -24,22 +24,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_rapi_muid ON rapi(muid) WHERE muid <> '';
 
 -- ---------------------------------------------------------------------------
 -- 2. lapi.source
---    中心 lapi 只会是 auto（custom 在导出/推送侧已过滤）。存量行按四段身份
---    推断回填：任一段非空 = auto，全空 = custom（理论上中心不该有，防御）。
+--    中心 lapi 只会是 auto（custom 在导出/推送侧已过滤）。存量行一律回填
+--    auto——**不做"四段身份全空就判 custom"的推断**：早期手工建的接口四段
+--    可能就是空的，那样会把中心正常接口标成 custom，随后被 get_bundle 过滤掉，
+--    代理端会误以为这些接口消失了。
 -- ---------------------------------------------------------------------------
 ALTER TABLE lapi ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
 
-UPDATE lapi SET source = 'auto'
- WHERE source = ''
-   AND (COALESCE(vendor,'') <> '' OR COALESCE(series,'') <> ''
-        OR COALESCE(model_name,'') <> '' OR COALESCE(version,'') <> ''
-        OR COALESCE(suffix,'') <> '');
+UPDATE lapi SET source = 'auto' WHERE source = '';
 
-UPDATE lapi SET source = 'custom' WHERE source = '';
-
--- 中心不该有手工接口：存在即清掉（它们的链也一并删，FK CASCADE）。
--- 若你确认中心从未混入 custom，这段是无害空转。
-DELETE FROM lapi WHERE source = 'custom';
+-- 注意：**不要**在这里 DELETE 任何 lapi 行。
+-- 删行会经 FK CASCADE 带走 lapi_rapi_order 里的路由链，中心数据不可恢复。
+-- 中心是否对外暴露 custom 由 get_bundle 的 WHERE 过滤保证——过滤是只读的，
+-- 删行是破坏性的，两者不等价。若确实要清理，先备份再手工执行：
+--   SELECT id, alias FROM lapi WHERE source = 'custom';  -- 先看清楚有哪些
 
 -- ---------------------------------------------------------------------------
 -- 3. lapi_rapi_order.rapi_muid
