@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gateway/internal/db"
@@ -46,6 +47,9 @@ type Store struct {
 	key       string
 	onChanged func() // 每次成功写之后触发（刷新本地镜像）
 	http      *http.Client
+	// auditMuted 为 true 时不做逐行中心写审计：ReplaceAll（本地→中心整体
+	// 覆盖）会逐行 POST 几百条，逐行记只会把面板系统日志刷满。
+	auditMuted atomic.Bool
 }
 
 // New 构造中心 Store。onChanged 在每次成功写后被调用（service 层用它触发
@@ -81,6 +85,7 @@ const (
 // call 执行一次 PostgREST 调用。method 为 GET 时 out 解码为 JSON；
 // 写方法带 Prefer: return=representation 以便读回服务端生成的 id/时间戳。
 func (s *Store) call(method, table, query string, body any, out any) error {
+	start := time.Now()
 	u := s.url + "/rest/v1/" + table
 	if query != "" {
 		u += "?" + query
@@ -106,6 +111,7 @@ func (s *Store) call(method, table, query string, body any, out any) error {
 	}
 	resp, err := s.http.Do(req)
 	if err != nil {
+		s.auditCenter(method, table, query, 0, time.Since(start), err)
 		return err
 	}
 	defer resp.Body.Close()
@@ -114,14 +120,17 @@ func (s *Store) call(method, table, query string, body any, out any) error {
 		return err
 	}
 	if resp.StatusCode >= 300 {
-		return wrapCredErr(fmt.Errorf("supabase %s %s: http %d: %s",
+		werr := wrapCredErr(fmt.Errorf("supabase %s %s: http %d: %s",
 			method, table, resp.StatusCode, truncateBody(data)))
+		s.auditCenter(method, table, query, resp.StatusCode, time.Since(start), werr)
+		return werr
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
 			return fmt.Errorf("supabase %s %s: decode: %w", method, table, err)
 		}
 	}
+	s.auditCenter(method, table, query, resp.StatusCode, time.Since(start), nil)
 	return nil
 }
 
@@ -129,6 +138,53 @@ func (s *Store) changed() {
 	if s.onChanged != nil {
 		s.onChanged()
 	}
+}
+
+// auditCenter 把一次中心写（POST/PATCH/DELETE）记成数据库变更：
+// 进程日志（component=center）+ 本地 system_logs（面板可见）。
+// 失败也记（level=error）——"写没写成"本身就是要看见的信息。
+func (s *Store) auditCenter(method, table, query string, status int, d time.Duration, err error) {
+	if method == http.MethodGet || s.auditMuted.Load() {
+		return
+	}
+	op := db.OpCreate
+	switch method {
+	case http.MethodPatch:
+		op = db.OpUpdate
+	case http.MethodDelete:
+		op = db.OpDelete
+	}
+	if err != nil {
+		logger.DefaultConsole().Error("center", "[DB] center write failed",
+			"method", method, "table", table, "query", query, "error", err.Error())
+		if d2 := db.Get(); d2 != nil {
+			d2.AuditNote("error", db.ActorCenter,
+				fmt.Sprintf("中心写失败 %s %s（filter=%s）：%v", method, table, query, err))
+		}
+		return
+	}
+	detail := fmt.Sprintf("http=%d %dms", status, d.Milliseconds())
+	if q := strings.TrimSpace(query); q != "" {
+		detail = "filter=" + q + " " + detail
+	}
+	if d2 := db.Get(); d2 != nil {
+		d2.AuditChange(op, table, db.ActorCenter, idFromQuery(query), detail)
+		return
+	}
+	// 没有本地库（测试/启动早期）：至少留进程日志。
+	logger.DefaultConsole().Info("center", "[DB] "+method+" "+table, "query", query, "detail", detail)
+}
+
+// idFromQuery 从 PostgREST filter 里取主键（id=eq.N），取不到返回 0。
+func idFromQuery(q string) int64 {
+	for _, p := range strings.Split(q, "&") {
+		if v, ok := strings.CutPrefix(p, "id=eq."); ok {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 // Changed 供 service 层在一次复合保存结束后显式触发一次镜像刷新
@@ -658,6 +714,24 @@ func (s *Store) DetachKeyFromRAPIs(keyID int64) ([]string, error) {
 // 空 KeyIDs = 该端点不绑定任何凭据 = 用该平台全部凭据，与本地 key_ids 语义同义。
 
 // bindingsByRAPI 一次读回全表绑定，归拢成 rapi_id → credential_id CSV。
+// bindingsForRAPI 只取单个端点的绑定（按 rapi_id 过滤）。
+// 旧实现 bindingsByRAPI() 拉全表再挑一行——中心模式下是白拉 96 行。
+// 保存路径上每多一次全表读就多约 1 秒。
+func (s *Store) bindingsForRAPI(rapiID int64) (string, error) {
+	rows, err := s.callList(tblBind,
+		"select=credential_id&rapi_id=eq."+strconv.FormatInt(rapiID, 10)+"&order=credential_id.asc")
+	if err != nil {
+		return "", err
+	}
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if cf, ok := r["credential_id"].(float64); ok {
+			ids = append(ids, strconv.FormatInt(int64(cf), 10))
+		}
+	}
+	return strings.Join(ids, ","), nil
+}
+
 func (s *Store) bindingsByRAPI() (map[int64]string, error) {
 	rows, err := s.callList(tblBind, "select=rapi_id,credential_id")
 	if err != nil {
@@ -812,15 +886,41 @@ func (s *Store) GetRAPIByID(id int64) (*models.RAPIWithPlatform, error) {
 	if err != nil || wp == nil {
 		return wp, err
 	}
-	// v2：绑定来自 endpoint_credential。
-	if binds, err := s.bindingsByRAPI(); err == nil {
-		wp.KeyIDs = binds[wp.ID]
+	// 只取这一个端点的绑定。旧实现调 bindingsByRAPI() 拉全表再挑一行，
+	// 中心模式下每多一次全表读就多约 1 秒。
+	if ids, err := s.bindingsForRAPI(wp.ID); err == nil {
+		wp.KeyIDs = ids
 	}
 	return wp, nil
 }
 
+// GetRAPIAvailability 是保存路径专用的轻量读：只要 enabled/available，
+// 不拉平台 Key 列表、不拉绑定表。
+//
+// 保存 handler 用它判断"改之前是否失效"（决定要不要后台重探测），
+// 而通用 GetRAPIByID 会额外读平台全部 Key（中心模式下约 1 秒）。
+// 语义上等价于 GetRAPIByID 的 (Enabled, Available) 两个字段。
+func (s *Store) GetRAPIAvailability(id int64) (enabled, available bool, found bool, err error) {
+	var raws []models.RAPI
+	if err = s.call(http.MethodGet, tblRAPI,
+		"select=id,enabled&id=eq."+strconv.FormatInt(id, 10)+"&limit=1", nil, &raws); err != nil {
+		return false, false, false, err
+	}
+	if len(raws) == 0 {
+		return false, false, false, nil
+	}
+	// 中心无健康态列：与 rapiToWithPlatform 一致，Available 恒 true。
+	return raws[0].Enabled, true, true, nil
+}
+
 // getRAPIByIDNoBindings 组装单个端点（平台 + 平台凭据），**不含**绑定。
-// 供 GetRAPIsForLAPI 复用：整链只拉一次绑定表，避免 N+1 次全表读。
+//
+// 绑定由调用方按需单独取：GetRAPIByID 一次 bindingsForRAPI；SetLAPIRAPIOrder
+// 只要 MUID（拿整条链去写 rapi_muid 列）。
+//
+// 历史上这里还有一个 withKeys 开关（“保存路径跳过平台 Key 列表”），但保存路径
+// 最后改成走 GetRAPIAvailability，那个参数实测永远为 true，已删——留着只会
+// 让人以为存在一条“不读 Key”的分支。
 func (s *Store) getRAPIByIDNoBindings(id int64) (*models.RAPIWithPlatform, error) {
 	var raws []models.RAPI
 	if err := s.call(http.MethodGet, tblRAPI,
@@ -1074,18 +1174,50 @@ func (s *Store) GetLAPIRAPIMapping(lapiID int64) ([]int64, error) {
 	return out, nil
 }
 
-// GetAllLAPIRAPIOrders 一次取回全部路由链映射，消掉逐接口查询的 N+1。
-// 中心模式下这是唯一能一次拿全的方式（PostgREST 无 join 聚合，但整表很小）。
-func (s *Store) GetAllLAPIRAPIOrders() ([]db.LAPIRAPIOrder, error) {
-	rows, err := s.callList(tblOrder, "select=lapi_id,rapi_id,rapi_muid,order_index&order=lapi_id.asc,order_index.asc")
+// GetLAPIIDsForRAPI 反查某模型挂在哪些接口上。保存路径专用：
+// 只需要"这个模型在哪几条链里"，不必拉全表接口 + 全表路由链。
+func (s *Store) GetLAPIIDsForRAPI(rapiID int64) ([]int64, error) {
+	rows, err := s.callList(tblOrder,
+		"select=lapi_id&rapi_id=eq."+strconv.FormatInt(rapiID, 10)+"&order=lapi_id.asc")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		if f, ok := r["lapi_id"].(float64); ok {
+			out = append(out, int64(f))
+		}
+	}
+	return out, nil
+}
+
+// GetLAPIRAPIOrdersForLAPIs 一次取回指定接口的完整路由链（按 lapi_id, order_index 排序）。
+// 与 GetLAPIIDsForRAPI 配套：面板保存摘链时先反查受影响接口，再用一条
+// in.(...) 查询把整段链读回；逐接口 GetLAPIRAPIMapping 是每条链一次
+// HTTPS 往返（实测约 1 秒）。
+func (s *Store) GetLAPIRAPIOrdersForLAPIs(lapiIDs []int64) ([]db.LAPIRAPIOrder, error) {
+	if len(lapiIDs) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(lapiIDs))
+	for i, id := range lapiIDs {
+		ids[i] = strconv.FormatInt(id, 10)
+	}
+	filter := "&lapi_id=in.(" + strings.Join(ids, ",") + ")&order=lapi_id.asc,order_index.asc"
+	rows, err := s.callList(tblOrder, "select=lapi_id,rapi_id,rapi_muid,order_index"+filter)
 	if err != nil {
 		// 中心尚未升级到 v3（无 rapi_muid 列）时退回不带该列的查询，
 		// 否则整次读取失败会让保存直接报错。
-		rows, err = s.callList(tblOrder, "select=lapi_id,rapi_id,order_index&order=lapi_id.asc,order_index.asc")
+		rows, err = s.callList(tblOrder, "select=lapi_id,rapi_id,order_index"+filter)
 		if err != nil {
 			return nil, err
 		}
 	}
+	return parseOrderRows(rows), nil
+}
+
+// parseOrderRows 把 PostgREST 行映射成 LAPIRAPIOrder（缺列留零值）。
+func parseOrderRows(rows []map[string]any) []db.LAPIRAPIOrder {
 	out := make([]db.LAPIRAPIOrder, 0, len(rows))
 	for _, r := range rows {
 		var o db.LAPIRAPIOrder
@@ -1103,7 +1235,7 @@ func (s *Store) GetAllLAPIRAPIOrders() ([]db.LAPIRAPIOrder, error) {
 		}
 		out = append(out, o)
 	}
-	return out, nil
+	return out
 }
 
 func (s *Store) GetRAPIsForLAPI(lapiID int64) ([]models.RAPIWithPlatform, error) {
@@ -1211,6 +1343,10 @@ type LocalSnapshot struct {
 // 不传 id（中心自增）避免序列错位（PostgREST 无法 setval）；token 走 s.enc 边界。
 // 非原子：中途失败留部分状态，重跑幂等（全删全插）。返回新中心各表行数。
 func (s *Store) ReplaceAll(local LocalSnapshot) (map[string]int, error) {
+	// 逐行中心写审计静默：整体覆盖是"一次动作、几百行"，由调用方（推送接口）
+	// 记一条汇总；逐行记只会把系统日志刷满、把真正的单行变更淹没。
+	s.auditMuted.Store(true)
+	defer s.auditMuted.Store(false)
 	// 1) DELETE 全表，子→父。
 	for _, t := range []string{tblOrder, tblBind, tblRAPI, tblCred, tblLAPI, tblPlatform} {
 		if err := s.call(http.MethodDelete, t, "id=gte.0", nil, nil); err != nil {

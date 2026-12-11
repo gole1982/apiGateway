@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -20,6 +22,10 @@ import (
 type DB struct {
 	conn *sql.DB
 	mu   sync.RWMutex
+	// auditOff 关闭审计落库（单测用）。生产恒为 false：审计是“数据变动必须
+	// 可见”的一部分。单测里大量用例绕过 db.mu 直接 db.conn.Exec，审计 worker
+	// 并发写同一条 SQLite 连接会撞 SQLITE_BUSY，所以测试库默认关掉。
+	auditOff atomic.Bool
 }
 
 var instance *DB
@@ -1158,6 +1164,8 @@ func (db *DB) CreatePlatform(p *models.Platform) error {
 		return err
 	}
 	p.ID = id
+	db.AuditChange(OpCreate, "platform", ActorLocal, id,
+		auditDetail("name="+p.Name, "base="+p.BaseURL, fmt.Sprintf("enabled=%t", p.Enabled)))
 	return nil
 }
 
@@ -1191,7 +1199,12 @@ func (db *DB) UpdatePlatform(p *models.Platform) error {
 		WHERE id = ?
 	`, p.Name, p.BaseURL, encToken, boolToInt(p.Enabled), boolToInt(p.Available), p.Notes, p.CustomHeaders, formats, p.FormatEndpoints, p.LoginAccount, p.ID)
 
-	return err
+	if err != nil {
+		return err
+	}
+	db.AuditChange(OpUpdate, "platform", ActorLocal, p.ID,
+		auditDetail("name="+p.Name, "base="+p.BaseURL, fmt.Sprintf("enabled=%t", p.Enabled)))
+	return nil
 }
 
 func (db *DB) DeletePlatform(id int64) error {
@@ -1221,8 +1234,11 @@ func (db *DB) DeletePlatform(id int64) error {
 		return fmt.Errorf("该平台下还有 %d 个模型，请先删除: %s", rapiCount, strings.Join(aliases, ", "))
 	}
 
-	_, err = db.conn.Exec("DELETE FROM platform WHERE id = ?", id)
-	return err
+	if _, err = db.conn.Exec("DELETE FROM platform WHERE id = ?", id); err != nil {
+		return err
+	}
+	db.AuditChange(OpDelete, "platform", ActorLocal, id, "")
+	return nil
 }
 
 // ============ RAPI Operations ============
@@ -1262,6 +1278,26 @@ func (db *DB) GetRAPIByID(id int64) (*models.RAPIWithPlatform, error) {
 		return nil, sql.ErrNoRows
 	}
 	return &results[0], nil
+}
+
+// GetRAPIAvailability 轻量读：只取 enabled/available 两列。
+//
+// 保存路径只需要“改之前是否失效”一个布尔，用 GetRAPIByID 会把平台、
+// 全量凭据、绑定一起组装出来（中心模式下是多次往返）。语义与
+// GetRAPIByID 的这两个字段一致；found=false 表示行不存在。
+func (db *DB) GetRAPIAvailability(id int64) (enabled, available, found bool, err error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	var en, av int
+	err = db.conn.QueryRow(`SELECT enabled, available FROM rapi WHERE id = ?`, id).Scan(&en, &av)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, false, nil
+	}
+	if err != nil {
+		return false, false, false, err
+	}
+	return en != 0, av != 0, true, nil
 }
 
 func (db *DB) queryRAPIsWithPlatform(query string, args ...interface{}) ([]models.RAPIWithPlatform, error) {
@@ -1391,6 +1427,8 @@ func (db *DB) CreateRAPI(r *models.RAPI) error {
 	r.KeyIDs = db.derivedKeyIDs(id)
 	r.SupportedFormats = formats
 	r.Source = source
+	db.AuditChange(OpCreate, "rapi", ActorLocal, id,
+		auditDetail("alias="+r.Alias, "model="+r.Model, "platform="+strconv.FormatInt(r.PlatformID, 10), "source="+source))
 	return nil
 }
 
@@ -1421,6 +1459,8 @@ func (db *DB) UpdateRAPI(r *models.RAPI) error {
 		return err
 	}
 	r.KeyIDs = db.derivedKeyIDs(r.ID)
+	db.AuditChange(OpUpdate, "rapi", ActorLocal, r.ID,
+		auditDetail("alias="+r.Alias, "model="+r.Model, "platform="+strconv.FormatInt(r.PlatformID, 10)))
 	return nil
 }
 
@@ -1449,7 +1489,11 @@ func (db *DB) SetPlatformEnabled(id int64, enabled bool) error {
 	_, err := db.conn.Exec(`
 		UPDATE platform SET enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
 	`, boolToInt(enabled), id)
-	return err
+	if err != nil {
+		return err
+	}
+	db.AuditChange(OpToggle, "platform", ActorLocal, id, fmt.Sprintf("enabled=%t", enabled))
+	return nil
 }
 
 func (db *DB) SetPlatformAvailable(id int64, available bool) error {
@@ -1469,7 +1513,11 @@ func (db *DB) SetRAPIEnabled(id int64, enabled bool) error {
 	_, err := db.conn.Exec(`
 		UPDATE rapi SET enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
 	`, boolToInt(enabled), id)
-	return err
+	if err != nil {
+		return err
+	}
+	db.AuditChange(OpToggle, "rapi", ActorLocal, id, fmt.Sprintf("enabled=%t", enabled))
+	return nil
 }
 
 func (db *DB) SetRAPIAvailable(id int64, available bool) error {
@@ -1507,7 +1555,11 @@ func (db *DB) UpdateRAPIFormats(id int64, formatsJSON string) error {
 	_, err := db.conn.Exec(`
 		UPDATE rapi SET supported_formats = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
 	`, formatsJSON, id)
-	return err
+	if err != nil {
+		return err
+	}
+	db.AuditChange(OpUpdate, "rapi", ActorLocal, id, "supported_formats="+formatsJSON)
+	return nil
 }
 
 // UpdatePlatformFormats writes the platform-level supported_formats (authoritative)
@@ -1538,7 +1590,12 @@ func (db *DB) UpdatePlatformFormats(platformID int64, formatsJSON string, propag
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpUpdate, "platform", ActorLocal, platformID,
+		auditDetail("supported_formats="+formatsJSON, fmt.Sprintf("propagate=%t", propagateToRAPIs), "format_endpoints="+formatEndpointsJSON))
+	return nil
 }
 
 // UpdateRAPIHeaders updates only the custom_headers field for a RAPI.
@@ -1549,7 +1606,11 @@ func (db *DB) UpdateRAPIHeaders(id int64, headersJSON string) error {
 	_, err := db.conn.Exec(`
 		UPDATE rapi SET custom_headers = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
 	`, headersJSON, id)
-	return err
+	if err != nil {
+		return err
+	}
+	db.AuditChange(OpUpdate, "rapi", ActorLocal, id, "custom_headers="+headersJSON)
+	return nil
 }
 
 func (db *DB) SetLAPIEnabled(id int64, enabled bool) error {
@@ -1557,7 +1618,11 @@ func (db *DB) SetLAPIEnabled(id int64, enabled bool) error {
 	defer db.mu.Unlock()
 
 	_, err := db.conn.Exec(`UPDATE lapi SET enabled = ? WHERE id = ?`, boolToInt(enabled), id)
-	return err
+	if err != nil {
+		return err
+	}
+	db.AuditChange(OpToggle, "lapi", ActorLocal, id, fmt.Sprintf("enabled=%t", enabled))
+	return nil
 }
 
 // GetEnabledRAPIsForLAPI returns only enabled+available RAPIs for a LAPI
@@ -1610,8 +1675,11 @@ func (db *DB) DeleteRAPI(id int64) error {
 		return fmt.Errorf("该模型被路由引用，请先从以下路由中移除: %s", strings.Join(aliases, ", "))
 	}
 
-	_, err = db.conn.Exec("DELETE FROM rapi WHERE id = ?", id)
-	return err
+	if _, err = db.conn.Exec("DELETE FROM rapi WHERE id = ?", id); err != nil {
+		return err
+	}
+	db.AuditChange(OpDelete, "rapi", ActorLocal, id, "")
+	return nil
 }
 
 // DeleteRAPICascade deletes a RAPI and removes all its references from lapi_rapi_order and rapi_metrics.
@@ -1635,7 +1703,11 @@ func (db *DB) DeleteRAPICascade(id int64) error {
 	if _, err := tx.Exec("DELETE FROM rapi WHERE id = ?", id); err != nil {
 		return fmt.Errorf("删除模型失败: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpDelete, "rapi", ActorLocal, id, "cascade=1（同时清其路由链与统计）")
+	return nil
 }
 
 // DeletePlatformCascade deletes a platform and all its child RAPIs (with their references).
@@ -1673,7 +1745,11 @@ func (db *DB) DeletePlatformCascade(id int64) error {
 	if _, err := tx.Exec("DELETE FROM platform WHERE id = ?", id); err != nil {
 		return fmt.Errorf("删除平台失败: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpDelete, "platform", ActorLocal, id, "cascade=1（级联删除其模型/凭据/路由链/统计）")
+	return nil
 }
 
 // GetRAPIsByPlatform returns all RAPIs for a specific platform
@@ -1878,6 +1954,7 @@ func (db *DB) CreateLAPI(u *models.LAPI) error {
 		return err
 	}
 	u.ID = id
+	db.AuditChange(OpCreate, "lapi", ActorLocal, id, auditDetail("alias="+u.Alias, "source="+normalizeLAPISource(u.Source)))
 	return nil
 }
 
@@ -1901,10 +1978,18 @@ func (db *DB) UpdateLAPI(l *models.LAPI) error {
 	// source 为空时不覆盖既有值（PUT 全量回写可能不带它）。
 	if src := normalizeLAPISource(l.Source); src != "" {
 		_, err := db.conn.Exec("UPDATE lapi SET alias = ?, notes = ?, vendor = ?, series = ?, model_name = ?, version = ?, suffix = ?, enabled = ?, source = ? WHERE id = ?", l.Alias, l.Notes, l.Vendor, l.Series, l.ModelName, l.Version, l.Suffix, enabledVal, src, l.ID)
-		return err
+		if err != nil {
+			return err
+		}
+		db.AuditChange(OpUpdate, "lapi", ActorLocal, l.ID, auditDetail("alias="+l.Alias, "source="+src))
+		return nil
 	}
 	_, err := db.conn.Exec("UPDATE lapi SET alias = ?, notes = ?, vendor = ?, series = ?, model_name = ?, version = ?, suffix = ?, enabled = ? WHERE id = ?", l.Alias, l.Notes, l.Vendor, l.Series, l.ModelName, l.Version, l.Suffix, enabledVal, l.ID)
-	return err
+	if err != nil {
+		return err
+	}
+	db.AuditChange(OpUpdate, "lapi", ActorLocal, l.ID, "alias="+l.Alias)
+	return nil
 }
 
 // SetLAPISource 只改接口的来历标记（auto/custom）。
@@ -1915,7 +2000,11 @@ func (db *DB) SetLAPISource(id int64, source string) error {
 		return fmt.Errorf("invalid lapi source %q", source)
 	}
 	_, err := db.conn.Exec(`UPDATE lapi SET source = ? WHERE id = ?`, source, id)
-	return err
+	if err != nil {
+		return err
+	}
+	db.AuditChange(OpUpdate, "lapi", ActorLocal, id, "source="+source)
+	return nil
 }
 
 // ============ LAPI Chain Nodes（自定义接口调用节点） ============
@@ -1943,7 +2032,11 @@ func (db *DB) SetLAPIChainNodes(lapiID int64, nodes []models.LAPIChainNode) erro
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpChain, "lapi_chain_node", ActorLocal, lapiID, "nodes="+strconv.Itoa(len(nodes)))
+	return nil
 }
 
 // GetLAPIChainNodes 读回某接口的非模型调用节点（按顺序）。
@@ -1993,7 +2086,11 @@ func (db *DB) DeleteLAPI(id int64) error {
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpDelete, "lapi", ActorLocal, id, "（同时清其路由链与统计）")
+	return nil
 }
 
 // ============ LAPI-RAPI Mapping Operations ============
@@ -2056,7 +2153,11 @@ func (db *DB) SetLAPIRAPIOrder(lapiID int64, rapiIDs []int64) error {
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpChain, "lapi_rapi_order", ActorLocal, lapiID, "models="+strconv.Itoa(len(rapiIDs)))
+	return nil
 }
 
 func (db *DB) GetLAPIRAPIMapping(lapiID int64) ([]int64, error) {
@@ -2080,6 +2181,30 @@ func (db *DB) GetLAPIRAPIMapping(lapiID int64) ([]int64, error) {
 		rapiIDs = append(rapiIDs, id)
 	}
 	return rapiIDs, nil
+}
+
+// GetLAPIIDsForRAPI 反查某模型挂在哪些接口上（保存路径专用）。
+func (db *DB) GetLAPIIDsForRAPI(rapiID int64) ([]int64, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	rows, err := db.conn.Query(`
+		SELECT lapi_id FROM lapi_rapi_order WHERE rapi_id = ? ORDER BY lapi_id ASC
+	`, rapiID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]int64, 0, 4)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // ============ Platform Key CRUD ============
@@ -2628,6 +2753,11 @@ func (db *DB) migrateAddMUID() {
 		`UPDATE lapi_rapi_order SET rapi_muid = (SELECT muid FROM rapi WHERE rapi.id = lapi_rapi_order.rapi_id) WHERE rapi_muid = ''`)
 	db.execMigrationDDL("migrateAddMUID/idx_lapi_rapi_muid",
 		`CREATE INDEX IF NOT EXISTS idx_lapi_rapi_muid ON lapi_rapi_order(rapi_muid)`)
+	// 保存路径的“模型挂在哪些接口”反查走 rapi_id；表上原有的唯一索引
+	// UNIQUE(lapi_id, rapi_id) 前缀是 lapi_id，用不上，反查会全表扫。
+	// 行数现在很小（几十行），但这是每次保存都走的查询，索引成本可忽略。
+	db.execMigrationDDL("migrateAddMUID/idx_lapi_rapi_order_rapi_id",
+		`CREATE INDEX IF NOT EXISTS idx_lapi_rapi_order_rapi_id ON lapi_rapi_order(rapi_id)`)
 }
 
 // migrateAddModelIdentityColumns adds series, model_name, and version columns to both
@@ -2949,7 +3079,11 @@ func (db *DB) SetPlatformSortOrder(ids []int64) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpReorder, "platform", ActorLocal, 0, "rows="+strconv.Itoa(len(ids)))
+	return nil
 }
 
 // SetRAPISortOrder persists a new display order for rapis.
@@ -2968,7 +3102,11 @@ func (db *DB) SetRAPISortOrder(ids []int64) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpReorder, "rapi", ActorLocal, 0, "rows="+strconv.Itoa(len(ids)))
+	return nil
 }
 
 // SetLAPISortOrder persists a new display order for lapis.
@@ -2987,7 +3125,11 @@ func (db *DB) SetLAPISortOrder(ids []int64) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpReorder, "lapi", ActorLocal, 0, "rows="+strconv.Itoa(len(ids)))
+	return nil
 }
 
 // ============ Change Log ============

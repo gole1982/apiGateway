@@ -37,6 +37,8 @@ func setupTestDB(t *testing.T) *DB {
 	}
 
 	instance = &DB{conn: conn}
+	// 审计 worker 与直接 conn.Exec 的用例会抢 SQLite 写锁；测试库默认关审计。
+	instance.auditOff.Store(true)
 
 	_, err = conn.Exec(`
 		CREATE TABLE IF NOT EXISTS platform (
@@ -183,6 +185,19 @@ func setupTestDB(t *testing.T) *DB {
 		CREATE INDEX IF NOT EXISTS idx_rapi_metrics_lapi ON rapi_metrics(lapi_id);
 		CREATE INDEX IF NOT EXISTS idx_rapi_platform ON rapi(platform_id);
 		CREATE INDEX IF NOT EXISTS idx_trends_minute ON request_trends(minute_bucket);
+		-- 审计与设置：生产 schema 里有，测试库也得有（SetSetting / 审计落库都要用）。
+		CREATE TABLE IF NOT EXISTS settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL DEFAULT '',
+			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE TABLE IF NOT EXISTS system_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			level TEXT NOT NULL DEFAULT 'info',
+			category TEXT NOT NULL DEFAULT '',
+			message TEXT NOT NULL DEFAULT '',
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);
 	`)
 	if err != nil {
 		t.Fatalf("failed to create tables: %v", err)
@@ -262,6 +277,8 @@ func TestInitAtPathLegacyUpgradeAndRestart(t *testing.T) {
 		t.Fatalf("open legacy: %v", err)
 	}
 	instance = &DB{conn: conn}
+	// 审计 worker 与直接 conn.Exec 的用例会抢 SQLite 写锁；测试库默认关审计。
+	instance.auditOff.Store(true)
 	if _, err := conn.Exec(`
 		CREATE TABLE platform (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -359,6 +376,8 @@ func TestMigrateRAPIUniqueAliasPreservesColumns(t *testing.T) {
 	}
 	t.Cleanup(func() { conn.Close() })
 	instance = &DB{conn: conn}
+	// 审计 worker 与直接 conn.Exec 的用例会抢 SQLite 写锁；测试库默认关审计。
+	instance.auditOff.Store(true)
 
 	// Pre-migration schema: global UNIQUE(alias), but with sort_order already
 	// present (migrateAddSortOrderColumns runs before this migration in Init).

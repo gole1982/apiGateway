@@ -174,6 +174,19 @@ CGO_ENABLED=0 go build -o /tmp/gateway ./cmd/gateway
 - **日志清理启动 1 分钟后先跑一次、之后每小时**（`CleanupInterval` 单位小时，默认 1）；保留上限
   `[log] max_age_days / max_records`。`log_events` 不再重复存 `request_body`（`compactEventForStorage`），有 `request_id` 索引。
   会话写库：开始 `ON CONFLICT DO NOTHING`、结束 `FinishSession` upsert（与异步先后无关），计数每 10 次落一次。
+- **数据库变动必须留痕（2026-12-12 需求：含同步操作）**：定义类写入统一走 `db.AuditChange` ——
+  进程日志（`slog`，component=db/center，字段 op/table/actor/id/detail）+ 本地 `system_logs`
+  （category=`db`，面板「系统/中心互联日志」可筛）。新增一个定义写函数就要补一条，否则面板上
+  “数据自己变了”。
+  - 审计落库是独立 goroutine + 有界队列（`audit.go`）：写函数都持 `db.mu`，直接 `InsertSystemLog` 会自锁死；
+    队列满宁可丢弃并计数（`/api/status` 的 `db_audit.dropped`），也不阻塞业务写入。
+  - **不审计**：运行时健康态（available/unavailable_reason）、token 缓存、`request_logs`/`rapi_metrics`/
+    `request_trends` 等逐请求遥测，以及同步内部记账 settings（`pending_remote_version`、`sync_dirty*`、
+    `sync_last_merge*`、`center_backup_latest`）——这些每轮都在变，记下来只会淹掉真正的定义变更。
+  - **同步要报分表增/改/删**：`ApplyBundleWithStats` 返回 `ApplyStats`（平台/凭据/模型/接口/路由链 +
+    绑定数），同步日志与 system_logs 都带这行；平台被删时其级联的子表行数在删除前先数出来计入 delta。
+  - `supabase.Store` 在 `call()` 里对 POST/PATCH/DELETE 审计（actor=center）；`ReplaceAll` 期间
+    `auditMuted` 静默逐行，只由推送接口记一条汇总。detail 里**绝不放 token/密码**。
 - **面板前端依赖 vendored**：`internal/service/assets/`（Vue 3.5.46、Chart.js 4.6.2）`go:embed` 进二进制，
   `/assets/*` 提供。升级时替换文件并改 `dashboard.html` 头部注释；不要改回 CDN。
 - **中心推送前备份 `settings.center_backup_latest` 已用本地主密钥加密**（`crypto.Decrypt` 后为 JSON）。

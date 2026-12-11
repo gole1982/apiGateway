@@ -1000,8 +1000,16 @@ func createWebHandler() http.Handler {
 			// Remember whether the model was unavailable before the edit, so a
 			// key_ids whitelist change that adds a usable key can trigger an
 			// automatic re-probe (previously it stayed dead until manual retry).
+			//
+			// 中心模式下走轻量读（只取 enabled/available，不拉平台 Key 列表 +
+			// 绑定表），通用 GetRAPIByID 会多两次全表读（各约 1 秒），而这里只用
+			// 得到“改之前是否失效”这一个布尔。
 			wasUnavailable := false
-			if prev, err := store.A().GetRAPIByID(rapi.ID); err == nil && prev != nil {
+			if av, ok := store.RAPIAvailabilityStoreOf(store.A()); ok {
+				if en, avail, found, err := av.GetRAPIAvailability(rapi.ID); err == nil && found {
+					wasUnavailable = en && !avail
+				}
+			} else if prev, err := store.A().GetRAPIByID(rapi.ID); err == nil && prev != nil {
 				wasUnavailable = prev.Enabled && !prev.Available
 			}
 			// 一次编辑包含多次写（UpdateRAPI + 自动映射的 SetLAPIRAPIOrder 等），
@@ -2751,7 +2759,7 @@ func createWebHandler() http.Handler {
 		}
 
 		cfg, _ := config.Load()
-		fmt.Fprintf(w, `{"version":%q,"proxy_port":%d,"web_port":%d,"rapi_count":%d,"lapi_count":%d,"total_requests":%d,"rapi_requested":%d,"lapi_requested":%d,"rapi_stats":{"requested_count":%d,"configured_count":%d},"lapi_stats":{"requested_count":%d,"configured_count":%d},"history":[`, Version, cfg.ProxyPort, cfg.WebPort, len(rapis), len(lapis), totalReq, rapiRequested, lapiRequested, rapiRequested, len(rapis), lapiRequested, len(lapis))
+		fmt.Fprintf(w, `{"version":%q,"proxy_port":%d,"web_port":%d,"rapi_count":%d,"lapi_count":%d,"total_requests":%d,"rapi_requested":%d,"lapi_requested":%d,"rapi_stats":{"requested_count":%d,"configured_count":%d},"lapi_stats":{"requested_count":%d,"configured_count":%d},"db_audit":{"written":%d,"dropped":%d},"history":[`, Version, cfg.ProxyPort, cfg.WebPort, len(rapis), len(lapis), totalReq, rapiRequested, lapiRequested, rapiRequested, len(rapis), lapiRequested, len(lapis), db.AuditWritten(), db.AuditDropped())
 
 		for i, h := range history {
 			if i > 0 {
@@ -3302,31 +3310,42 @@ func createLAPIForIdentity(rapi *models.RAPI) *models.LAPI {
 // detachRAPIFromOtherLAPIs 把模型从除 keepLAPIID 之外的所有接口里摘掉。
 // 接口因此变空时一并删除 —— 身份改过之后留下的空壳接口没有意义，
 // 而且会让面板的接口列表越来越长。
+//
+// 读取固定两次往返：一次按 rapi_id 反查受影响的接口，一次 in.(...) 把
+// 这些接口的完整路由链读回。不再拉全表接口 + 全表路由链（旧实现各约 1 秒），
+// 也不再逐接口 GetLAPIRAPIMapping（每条链一次往返）。
 func detachRAPIFromOtherLAPIs(rapiID, keepLAPIID int64) {
-	lapis, err := store.A().GetLAPIs()
+	lapiIDs, err := store.A().GetLAPIIDsForRAPI(rapiID)
 	if err != nil {
-		logger.DefaultConsole().Error("service", "[AUTO-MAP] list lapis failed", "error", err.Error())
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] reverse lookup chains failed",
+			"rapi_id", rapiID, "error", err.Error())
 		return
 	}
-	// 一次取回全部路由链，按 lapi_id 归拢。
-	// 旧实现是"每个接口发一次 GetLAPIRAPIMapping"，中心模式下 33 个接口 =
-	// 33 次 HTTPS 往返（实测单次约 1.8s），一次保存能拖到十几秒。整表很小，
-	// 一次拿全再在内存里分组，往返从 N 降到 1。
-	allOrders, err := store.A().GetAllLAPIRAPIOrders()
-	if err != nil {
-		logger.DefaultConsole().Error("service", "[AUTO-MAP] list all chains failed", "error", err.Error())
+	// 目标接口不回写；模型不在其它链上时直接返回，一次读都不发。
+	affected := make([]int64, 0, len(lapiIDs))
+	for _, lapiID := range lapiIDs {
+		if lapiID != keepLAPIID {
+			affected = append(affected, lapiID)
+		}
+	}
+	if len(affected) == 0 {
 		return
 	}
-	chainByLAPI := make(map[int64][]int64, len(lapis))
-	for _, o := range allOrders {
+	// 一次读回受影响链的全部行。读失败要报出来并整体放弃：只改了一半的链
+	// 比不改更糟（模型会同时留在新旧接口里，正是这套自动映射要避免的状态）。
+	orders, err := store.A().GetLAPIRAPIOrdersForLAPIs(affected)
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] read affected chains failed",
+			"rapi_id", rapiID, "lapi_ids", affected, "error", err.Error())
+		return
+	}
+	chainByLAPI := make(map[int64][]int64, len(affected))
+	for _, o := range orders {
 		chainByLAPI[o.LapiID] = append(chainByLAPI[o.LapiID], o.RAPIID)
 	}
 
-	for i := range lapis {
-		if lapis[i].ID == keepLAPIID {
-			continue
-		}
-		ids := chainByLAPI[lapis[i].ID]
+	for _, lapiID := range affected {
+		ids := chainByLAPI[lapiID]
 		kept := make([]int64, 0, len(ids))
 		removed := false
 		for _, id := range ids {
@@ -3340,22 +3359,22 @@ func detachRAPIFromOtherLAPIs(rapiID, keepLAPIID int64) {
 			continue
 		}
 		if len(kept) == 0 {
-			if err := store.A().DeleteLAPI(lapis[i].ID); err != nil {
+			if err := store.A().DeleteLAPI(lapiID); err != nil {
 				logger.DefaultConsole().Error("service", "[AUTO-MAP] delete empty lapi failed",
-					"lapi", lapis[i].Alias, "error", err.Error())
+					"lapi_id", lapiID, "error", err.Error())
 			} else {
 				logger.DefaultConsole().Info("service", "[AUTO-MAP] empty lapi removed",
-					"lapi", lapis[i].Alias, "rapi_id", rapiID)
+					"lapi_id", lapiID, "rapi_id", rapiID)
 			}
 			continue
 		}
-		if err := store.A().SetLAPIRAPIOrder(lapis[i].ID, kept); err != nil {
+		if err := store.A().SetLAPIRAPIOrder(lapiID, kept); err != nil {
 			logger.DefaultConsole().Error("service", "[AUTO-MAP] detach rapi failed",
-				"rapi_id", rapiID, "lapi", lapis[i].Alias, "error", err.Error())
+				"rapi_id", rapiID, "lapi_id", lapiID, "error", err.Error())
 			continue
 		}
 		logger.DefaultConsole().Info("service", "[AUTO-MAP] rapi detached from lapi",
-			"rapi_id", rapiID, "lapi", lapis[i].Alias)
+			"rapi_id", rapiID, "lapi_id", lapiID)
 	}
 }
 

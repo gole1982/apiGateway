@@ -222,7 +222,8 @@ func pullApplyBundle(ctx context.Context, client *bundle.Client, sourceURL strin
 	if err != nil {
 		return nil, err
 	}
-	if err := db.Get().ApplyBundle(env, sourceURL); err != nil {
+	stats, err := db.Get().ApplyBundleWithStats(env, sourceURL)
+	if err != nil {
 		sbSystemLog("error", "应用中心配置失败: "+err.Error())
 		return nil, err
 	}
@@ -233,11 +234,14 @@ func pullApplyBundle(ctx context.Context, client *bundle.Client, sourceURL strin
 		"credentials", len(env.Bundle.Credentials),
 		"rapis", len(env.Bundle.RAPIs),
 		"lapis", len(env.Bundle.LAPIs),
-		"bindings", len(env.Bundle.Bindings))
+		"bindings", len(env.Bundle.Bindings),
+		"delta", stats.Summary(),
+		"changed", stats.Changed())
 	sbSystemLog("info", "已应用新配置 v"+itoa(int(env.Version))+
 		"（平台×"+itoa(len(env.Bundle.Platforms))+" / 凭据×"+itoa(len(env.Bundle.Credentials))+
 		" / 模型×"+itoa(len(env.Bundle.RAPIs))+" / 接口×"+itoa(len(env.Bundle.LAPIs))+
-		" / 绑定×"+itoa(len(env.Bundle.Bindings))+"）")
+		" / 绑定×"+itoa(len(env.Bundle.Bindings))+"）"+
+		"；本次变更 "+stats.Summary())
 	return env, nil
 }
 
@@ -266,9 +270,15 @@ func applyMerge(env *bundle.Envelope, sourceURL string) error {
 	merged, sum := MergeBundles(*localSnap, env.Bundle)
 	sum.CenterVer = env.Version
 	mergedEnv := &bundle.Envelope{SchemaVersion: bundle.SchemaVersion, Version: env.Version, Bundle: merged}
-	if err := d.ApplyBundle(mergedEnv, sourceURL); err != nil {
+	stats, err := d.ApplyBundleWithStats(mergedEnv, sourceURL)
+	if err != nil {
 		sbSystemLog("error", "并集合并：本地应用失败: "+err.Error())
 		return err
+	}
+	logger.DefaultConsole().Info("service", "[SYNC] merged config applied",
+		"version", env.Version, "delta", stats.Summary(), "changed", stats.Changed())
+	if stats.Changed() {
+		sbSystemLog("info", "并集合并：本次本地变更 "+stats.Summary())
 	}
 	_ = d.SetSetting("pending_remote_version", "")
 
@@ -851,10 +861,14 @@ func doSyncPushCore(sup *supabase.Store) (map[string]int, error) {
 		sbSystemLog("error", "本地→中心推送失败: "+err.Error())
 		return nil, err
 	}
-	sbSystemLog("info", "本地→中心推送完成：平台×"+itoa(counts["platform"])+
-		" / 凭据×"+itoa(counts["credential"])+" / 模型×"+itoa(counts["rapi"])+
-		" / 绑定×"+itoa(counts["endpoint_credential"])+
-		" / 接口×"+itoa(counts["lapi"])+" / 路由链×"+itoa(counts["lapi_rapi_order"]))
+	// 推送是一次动作、多表覆盖：这里只留一条分表行数汇总（逐行审计已在
+	// supabase.ReplaceAll 里静默，否则面板系统日志会被刷满）。
+	summary := "平台×" + itoa(counts["platform"]) +
+		" / 凭据×" + itoa(counts["credential"]) + " / 模型×" + itoa(counts["rapi"]) +
+		" / 绑定×" + itoa(counts["endpoint_credential"]) +
+		" / 接口×" + itoa(counts["lapi"]) + " / 路由链×" + itoa(counts["lapi_rapi_order"])
+	logger.DefaultConsole().Info("service", "[SYNC] local→center push done", "counts", summary)
+	sbSystemLog("info", "本地→中心推送完成："+summary)
 	return counts, nil
 }
 

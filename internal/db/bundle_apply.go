@@ -114,6 +114,22 @@ func (db *DB) RewindLastGoodVersion(v int64) error {
 // 调用方在 Apply 成功后需重建 scheduler 快照（service 层持有 scheduler，
 // db 层不感知）。设计 §5.3。
 func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
+	_, err := db.ApplyBundleWithStats(env, sourceURL)
+	return err
+}
+
+// ApplyBundleWithStats 同 ApplyBundle，额外返回本次应用的分表增/改/删行数。
+// 同步日志靠它说清"这一轮到底改了什么"——只有"已应用 vN"看不出数据变化。
+func (db *DB) ApplyBundleWithStats(env *bundle.Envelope, sourceURL string) (ApplyStats, error) {
+	var st ApplyStats
+	if err := db.applyBundleInto(env, sourceURL, &st); err != nil {
+		return ApplyStats{}, err
+	}
+	return st, nil
+}
+
+// applyBundleInto 是 ApplyBundle 的实现，统计累加到 st（调用方持有 db.mu）。
+func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyStats) error {
 	if env == nil {
 		return errors.New("apply bundle: nil envelope")
 	}
@@ -142,6 +158,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 
 	now := time.Now()
 	b := &env.Bundle
+	st.Version = env.Version
 
 	// ---- 1. platform：按 base_url upsert（v2 业务键，镜像 idx_platform_base_url）----
 	platID := make(map[string]int64, len(b.Platforms))
@@ -173,6 +190,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 				p.SortOrder, now, id); err != nil {
 				return fmt.Errorf("update platform %q: %w", p.Name, err)
 			}
+			st.Platform.Updated++
 		case errors.Is(err, sql.ErrNoRows):
 			res, err := tx.Exec(`INSERT INTO platform
 					(name, base_url, token, last_token_fetch, enabled, available, notes,
@@ -188,6 +206,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 			if id, err = res.LastInsertId(); err != nil {
 				return fmt.Errorf("insert platform %q: last id: %w", p.Name, err)
 			}
+			st.Platform.Inserted++
 		default:
 			return fmt.Errorf("lookup platform %q: %w", p.Name, err)
 		}
@@ -213,9 +232,20 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 	}
 	rows.Close()
 	for _, id := range stalePlats {
+		// 平台删除会 FK CASCADE 带走其凭据/模型（连同它们的绑定/统计），
+		// 后面的“过期凭据/模型”扫描再看不到这些行。先数出来计入 delta，
+		// 否则日志只会说“平台 -1”，去了一堆子表却看不出来。
+		var nCred, nRAPI int
+		if qerr := tx.QueryRow(`SELECT COUNT(*) FROM credential WHERE platform_id=?`, id).Scan(&nCred); qerr == nil {
+			st.Credential.Deleted += nCred
+		}
+		if qerr := tx.QueryRow(`SELECT COUNT(*) FROM rapi WHERE platform_id=?`, id).Scan(&nRAPI); qerr == nil {
+			st.RAPI.Deleted += nRAPI
+		}
 		if _, err = tx.Exec(`DELETE FROM platform WHERE id=?`, id); err != nil {
 			return fmt.Errorf("delete stale platform %d: %w", id, err)
 		}
+		st.Platform.Deleted++
 	}
 
 	// ---- 2. credential：按 token_hash upsert（v2 业务键，镜像 idx_credential_token_hash）----
@@ -253,6 +283,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 				k.ExpiresAt, b2i(k.IsFree), now, id); err != nil {
 				return wrapCredErr(fmt.Errorf("update credential %s: %w", hash, err))
 			}
+			st.Credential.Updated++
 		case errors.Is(err, sql.ErrNoRows):
 			res, err := tx.Exec(`INSERT INTO credential
 					(platform_id, sort_order, token_hash, token, label, enabled,
@@ -266,6 +297,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 			if id, err = res.LastInsertId(); err != nil {
 				return fmt.Errorf("insert credential %s: last id: %w", hash, err)
 			}
+			st.Credential.Inserted++
 		default:
 			return fmt.Errorf("lookup credential %s: %w", hash, err)
 		}
@@ -297,6 +329,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 		if _, err = tx.Exec(`DELETE FROM credential WHERE id=?`, id); err != nil {
 			return fmt.Errorf("delete stale credential %d: %w", id, err)
 		}
+		st.Credential.Deleted++
 	}
 
 	// ---- 3. rapi：按 (platform_id, model) upsert（v2 业务键，镜像 idx_rapi_platform_model）----
@@ -369,6 +402,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 				if _, err = tx.Exec(`UPDATE lapi_rapi_order SET rapi_muid = ? WHERE rapi_id = ?`, muid, id); err != nil {
 					return fmt.Errorf("touch lapi_rapi_order muid %s: %w", muid, err)
 				}
+				st.RAPI.Updated++
 				goto rapiBound
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
@@ -397,6 +431,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 					r.Notes, r.SortOrder, muid, now, id); err != nil {
 					return fmt.Errorf("update rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
 				}
+				st.RAPI.Updated++
 				goto rapiBound
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
@@ -441,6 +476,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 			if id == 0 {
 				return fmt.Errorf("insert rapi (%s,%s): muid collision retries exhausted", r.PlatformBaseURL, r.Model)
 			}
+			st.RAPI.Inserted++
 		} else {
 			// v2 回退：无 MUID 的行按自然键 upsert（中心未回填 MUID 的旧数据）。
 			err = tx.QueryRow(`SELECT id FROM rapi WHERE platform_id=? AND model=?`, pid, r.Model).Scan(&id)
@@ -491,6 +527,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 				if id, ierr = res.LastInsertId(); ierr != nil {
 					return fmt.Errorf("insert rapi (%s,%s): last id: %w", r.PlatformBaseURL, r.Model, ierr)
 				}
+				st.RAPI.Inserted++
 			default:
 				return fmt.Errorf("lookup rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
 			}
@@ -533,6 +570,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 		if _, err = tx.Exec(`DELETE FROM rapi WHERE id=?`, id); err != nil {
 			return fmt.Errorf("delete stale rapi %d: %w", id, err)
 		}
+		st.RAPI.Deleted++
 	}
 
 	// ---- 4. lapi：按 alias upsert ----
@@ -551,6 +589,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 				l.ModelName, l.Version, l.Suffix, id); err != nil {
 				return fmt.Errorf("update lapi %q: %w", l.Alias, err)
 			}
+			st.LAPI.Updated++
 		case errors.Is(err, sql.ErrNoRows):
 			res, err := tx.Exec(`INSERT INTO lapi (alias, notes, enabled, vendor, series, model_name, version, suffix, source, created_at)
 				VALUES (?,?,?,?,?,?,?,?,?,?)`,
@@ -561,6 +600,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 			if id, err = res.LastInsertId(); err != nil {
 				return fmt.Errorf("insert lapi %q: last id: %w", l.Alias, err)
 			}
+			st.LAPI.Inserted++
 		default:
 			return fmt.Errorf("lookup lapi %q: %w", l.Alias, err)
 		}
@@ -590,13 +630,16 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 		if _, err = tx.Exec(`DELETE FROM lapi WHERE id=?`, id); err != nil {
 			return fmt.Errorf("delete stale lapi %d: %w", id, err)
 		}
+		st.LAPI.Deleted++
 	}
 
 	// ---- 5. lapi_rapi_order：全量 swap（本表无 metrics 关联，重插安全）----
 	// v3：只 swap auto 接口的链；手工接口（custom）的链本地保留，不参与中心同步。
-	if _, err = tx.Exec(`DELETE FROM lapi_rapi_order
+	if delRes, err := tx.Exec(`DELETE FROM lapi_rapi_order
 		WHERE lapi_id IN (SELECT id FROM lapi WHERE COALESCE(source, '') <> 'custom')`); err != nil {
 		return fmt.Errorf("clear lapi_rapi_order: %w", err)
+	} else if n, aerr := delRes.RowsAffected(); aerr == nil {
+		st.Order.Deleted = int(n)
 	}
 	for _, o := range b.LAPIRapiOrder {
 		lid, ok := lapiID[o.LAPIAlias]
@@ -625,6 +668,7 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 			lid, rpid, strings.TrimSpace(o.RAPIMUID), o.OrderIndex); err != nil {
 			return fmt.Errorf("insert lapi_rapi_order (%s,%s,%d): %w", o.LAPIAlias, o.RAPIMUID, o.OrderIndex, err)
 		}
+		st.Order.Inserted++
 	}
 
 	// ---- 6. 健康态归零（防 FSM 出错；metrics/logs 保留，设计 §5.3 定稿）----
@@ -656,6 +700,8 @@ func (db *DB) ApplyBundle(env *bundle.Envelope, sourceURL string) error {
 	if err = tx.Commit(); err != nil {
 		return fmt.Errorf("apply bundle: commit: %w", err)
 	}
+	// 绑定条目数：本次按端点自然键 + token_hash 重建的绑定行（含隐式"平台全凭据"）。
+	st.Bindings = len(b.Bindings)
 	return nil
 }
 

@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -319,6 +320,45 @@ func (db *DB) GetAllLAPIRAPIOrders() ([]LAPIRAPIOrder, error) {
 		orders = append(orders, o)
 	}
 	return orders, nil
+}
+
+// GetLAPIRAPIOrdersForLAPIs 一次取回指定接口的完整路由链（按 lapi_id, order_index 排序）。
+// 保存路径的摘链操作用它：反查拿到受影响接口后一次读回，避免逐接口查询的 N+1。
+func (db *DB) GetLAPIRAPIOrdersForLAPIs(lapiIDs []int64) ([]LAPIRAPIOrder, error) {
+	if len(lapiIDs) == 0 {
+		return nil, nil
+	}
+
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	placeholders := make([]string, len(lapiIDs))
+	args := make([]any, len(lapiIDs))
+	for i, id := range lapiIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+
+	rows, err := db.conn.Query(`
+		SELECT lapi_id, rapi_id, COALESCE(rapi_muid, ''), order_index
+		FROM lapi_rapi_order
+		WHERE lapi_id IN (`+strings.Join(placeholders, ",")+`)
+		ORDER BY lapi_id, order_index
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var orders []LAPIRAPIOrder
+	for rows.Next() {
+		var o LAPIRAPIOrder
+		if err := rows.Scan(&o.LapiID, &o.RAPIID, &o.RAPIMUID, &o.Order); err != nil {
+			return nil, err
+		}
+		orders = append(orders, o)
+	}
+	return orders, rows.Err()
 }
 
 // ---------------------------------------------------------------------------

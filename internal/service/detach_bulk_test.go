@@ -9,30 +9,70 @@ import (
 )
 
 // detachStore 记录路由链读取的调用次数。
-// 关键断言：detachRAPIFromOtherLAPIs 必须只发**一次** GetAllLAPIRAPIOrders，
-// 且**零次** GetLAPIRAPIMapping。旧实现是逐接口 GetLAPIRAPIMapping，
-// 中心模式下 33 个接口 = 33 次 HTTPS 往返（实测单次约 1.8s），
-// 一次保存被拖到十几秒。这个测试锁住"不再退回 N+1"。
+//
+// 关键断言：detachRAPIFromOtherLAPIs 必须发**一次**按 rapi_id 的反查
+// （GetLAPIIDsForRAPI）、**一次**按 lapi_id in.(...) 的批量链读，且
+// **零次**逐接口 GetLAPIRAPIMapping、**零次**全表接口读（GetLAPIs）。
+// 旧实现要么拉全表（两次全表读各约 1 秒），要么逐接口查链（每条链一次往返）。
+//
+// 全表路由链读（GetAllLAPIRAPIOrders）已从 Store 主接口移除：编译器直接
+// 堵死回退路径，这里只需守住剩下的全表接口读。
 type detachStore struct {
 	store.Store
 	lapis        []models.LAPI
 	orders       []db.LAPIRAPIOrder
-	allCalls     int
+	reverseCalls int
+	bundleCalls  int
+	bundledIDs   [][]int64
+	allLapiCalls int
 	perLAPICalls int
 	deleted      []int64
 	reordered    map[int64][]int64
 }
 
-func (s *detachStore) GetLAPIs() ([]models.LAPI, error) { return s.lapis, nil }
+func (s *detachStore) GetLAPIs() ([]models.LAPI, error) {
+	s.allLapiCalls++
+	return s.lapis, nil
+}
 
-func (s *detachStore) GetAllLAPIRAPIOrders() ([]db.LAPIRAPIOrder, error) {
-	s.allCalls++
-	return s.orders, nil
+// GetLAPIIDsForRAPI 反查：从 orders 里挑出该模型所在的接口。
+func (s *detachStore) GetLAPIIDsForRAPI(rapiID int64) ([]int64, error) {
+	s.reverseCalls++
+	var out []int64
+	for _, o := range s.orders {
+		if o.RAPIID == rapiID {
+			out = append(out, o.LapiID)
+		}
+	}
+	return out, nil
 }
 
 func (s *detachStore) GetLAPIRAPIMapping(lapiID int64) ([]int64, error) {
 	s.perLAPICalls++
-	return nil, nil
+	var out []int64
+	for _, o := range s.orders {
+		if o.LapiID == lapiID {
+			out = append(out, o.RAPIID)
+		}
+	}
+	return out, nil
+}
+
+// GetLAPIRAPIOrdersForLAPIs 批量链读：只回请求里那几条链的行。
+func (s *detachStore) GetLAPIRAPIOrdersForLAPIs(lapiIDs []int64) ([]db.LAPIRAPIOrder, error) {
+	s.bundleCalls++
+	s.bundledIDs = append(s.bundledIDs, append([]int64(nil), lapiIDs...))
+	want := make(map[int64]bool, len(lapiIDs))
+	for _, id := range lapiIDs {
+		want[id] = true
+	}
+	var out []db.LAPIRAPIOrder
+	for _, o := range s.orders {
+		if want[o.LapiID] {
+			out = append(out, o)
+		}
+	}
+	return out, nil
 }
 
 func (s *detachStore) DeleteLAPI(id int64) error {
@@ -49,7 +89,7 @@ func (s *detachStore) SetLAPIRAPIOrder(lapiID int64, rapiIDs []int64) error {
 }
 
 // 模型挂在多个接口上：从非目标接口摘掉，目标接口保留。
-func TestDetachRAPIFromOtherLAPIsUsesSingleBulkRead(t *testing.T) {
+func TestDetachRAPIFromOtherLAPIsUsesReverseLookup(t *testing.T) {
 	st := &detachStore{
 		lapis: []models.LAPI{
 			{ID: 1, Alias: "keep"},
@@ -71,11 +111,23 @@ func TestDetachRAPIFromOtherLAPIsUsesSingleBulkRead(t *testing.T) {
 
 	detachRAPIFromOtherLAPIs(7, 1)
 
-	if st.allCalls != 1 {
-		t.Errorf("GetAllLAPIRAPIOrders called %d times, want exactly 1 (bulk read)", st.allCalls)
+	if st.reverseCalls != 1 {
+		t.Errorf("GetLAPIIDsForRAPI called %d times, want exactly 1", st.reverseCalls)
+	}
+	if st.bundleCalls != 1 {
+		t.Errorf("GetLAPIRAPIOrdersForLAPIs called %d times, want exactly 1 (bulk chain read)", st.bundleCalls)
 	}
 	if st.perLAPICalls != 0 {
 		t.Errorf("GetLAPIRAPIMapping called %d times, want 0 (N+1 must be gone)", st.perLAPICalls)
+	}
+	// 只读真正要改写的链：目标接口 1 不在请求里。
+	if len(st.bundledIDs) == 1 {
+		if got := st.bundledIDs[0]; len(got) != 2 || got[0] != 2 || got[1] != 3 {
+			t.Errorf("bulk chain read ids = %v, want [2 3]", got)
+		}
+	}
+	if st.allLapiCalls != 0 {
+		t.Errorf("GetLAPIs called %d times, want 0 (no full-table read)", st.allLapiCalls)
 	}
 	// 接口 2 摘掉 7，保留 8
 	if got := st.reordered[2]; len(got) != 1 || got[0] != 8 {
@@ -95,8 +147,8 @@ func TestDetachRAPIFromOtherLAPIsUsesSingleBulkRead(t *testing.T) {
 	}
 }
 
-// 模型不在任何接口上：零写操作，但仍然只发一次批量读。
-func TestDetachRAPIFromOtherLAPIsNoopStillSingleRead(t *testing.T) {
+// 模型不在任何接口上：零写操作，反查一次即止。
+func TestDetachRAPIFromOtherLAPIsNoopStillSingleLookup(t *testing.T) {
 	st := &detachStore{
 		lapis:  []models.LAPI{{ID: 1, Alias: "keep"}, {ID: 2, Alias: "other"}},
 		orders: []db.LAPIRAPIOrder{{LapiID: 1, RAPIID: 7, Order: 0}},
@@ -107,8 +159,9 @@ func TestDetachRAPIFromOtherLAPIsNoopStillSingleRead(t *testing.T) {
 
 	detachRAPIFromOtherLAPIs(7, 1)
 
-	if st.allCalls != 1 || st.perLAPICalls != 0 {
-		t.Errorf("reads = bulk:%d perLAPI:%d, want 1/0", st.allCalls, st.perLAPICalls)
+	if st.reverseCalls != 1 || st.bundleCalls != 0 || st.allLapiCalls != 0 {
+		t.Errorf("reads = reverse:%d bundle:%d allLapi:%d, want 1/0/0",
+			st.reverseCalls, st.bundleCalls, st.allLapiCalls)
 	}
 	if len(st.deleted) != 0 || len(st.reordered) != 0 {
 		t.Errorf("no-op detach must not write: deleted=%v reordered=%v", st.deleted, st.reordered)

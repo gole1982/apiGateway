@@ -500,3 +500,10 @@ func (s *edgeStore) SetLAPIChainNodes(lapiID int64, nodes []models.LAPIChainNode
 func (s *edgeStore) GetLAPIChainNodes(lapiID int64) ([]models.LAPIChainNode, error) {
 	return s.local.GetLAPIChainNodes(lapiID)
 }
+
+// GetRAPIAvailability 同一类转发：它是可选接口（store.RAPIAvailabilityStore），
+// 不在 Store 主接口里。内嵌接口不会把底层具体类型的方法提升出来——不显式
+// 转发，edgeStore 上的类型断言就失败，保存路径会退回较重的 GetRAPIByID。
+func (s *edgeStore) GetRAPIAvailability(id int64) (enabled, available, found bool, err error) {
+	return s.local.GetRAPIAvailability(id)
+}

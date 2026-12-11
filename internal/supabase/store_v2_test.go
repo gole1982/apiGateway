@@ -2,6 +2,7 @@ package supabase
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -137,55 +138,86 @@ func (rt *restRouter) gotGets() []string {
 	return append([]string(nil), rt.gets...)
 }
 
-// filterMockRows 实现 PostgREST 的 id=eq.N / id=in.(a,b) 子集语义。
-// 只解析 id 列 —— 本 mock 只需要它；其他过滤一律不过滤（返回全量），
-// 调用方不得依赖未实现的过滤。
+// filterMockRows 实现 PostgREST 的列过滤子集：任意列的 col=eq.v / col=in.(a,b)。
+//
+// 早期只认 id 列，其他过滤一律返回全表 —— 于是 GetLAPIIDsForRAPI
+// （rapi_id=eq.N）、bindingsForRAPI（rapi_id=eq.N）、GetPlatformKeys
+// （platform_id=eq.N / token_hash=eq.h）在单测里都变成了“读全表再断言”，
+// 过滤条件写错也测不出来。现按真实 PostgREST 语义过滤（2026-12-12）。
+//
+// 值是数字还是字符串按行里同名字段的实际类型比较：数字列认 Go int / float64
+// （seed 手写值 vs JSON 解码值），字符串列（token_hash、alias 等）按原文比。
+// order/limit/select 等非过滤参数忽略。
 func filterMockRows(rows []map[string]any, rawQuery string) []map[string]any {
-	var eq *int64
-	in := map[int64]bool{}
-	hasIn := false
+	eq := map[string]string{}
+	inSet := map[string]map[string]bool{}
 	for _, p := range strings.Split(rawQuery, "&") {
-		if v, ok := strings.CutPrefix(p, "id=eq."); ok {
-			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-				c := n
-				eq = &c
+		k, v, ok := strings.Cut(p, "=")
+		if !ok {
+			continue
+		}
+		op, val, ok := strings.Cut(v, ".")
+		if !ok {
+			continue
+		}
+		switch op {
+		case "eq":
+			eq[k] = val
+		case "in":
+			set := map[string]bool{}
+			for _, s := range strings.Split(strings.Trim(val, "()"), ",") {
+				set[strings.TrimSpace(s)] = true
 			}
-		} else if v, ok := strings.CutPrefix(p, "id=in."); ok {
-			v = strings.Trim(v, "()")
-			for _, s := range strings.Split(v, ",") {
-				if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
-					in[n] = true
-					hasIn = true
+			inSet[k] = set
+		}
+	}
+	if len(eq) == 0 && len(inSet) == 0 {
+		return rows
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		keep := true
+		for col, want := range eq {
+			if !mockValueEq(r[col], want) {
+				keep = false
+				break
+			}
+		}
+		if keep {
+			for col, set := range inSet {
+				if !set[mockValueText(r[col])] {
+					keep = false
+					break
 				}
 			}
 		}
-	}
-	if eq == nil && !hasIn {
-		return rows
-	}
-	var out []map[string]any
-	for _, r := range rows {
-		// seed 行里的 id 可能是 Go int（手写）或 float64（JSON 解码形态），
-		// 真实 PostgREST 永远返回后者 —— 两种都认。
-		var id int64
-		switch v := r["id"].(type) {
-		case float64:
-			id = int64(v)
-		case int:
-			id = int64(v)
-		case int64:
-			id = v
-		default:
-			continue
-		}
-		if (eq != nil && id == *eq) || in[id] {
+		if keep {
 			out = append(out, r)
 		}
 	}
-	if out == nil {
-		return []map[string]any{}
-	}
 	return out
+}
+
+// mockValueText 把行里的数字字段归一成十进制文本（排除 3 写成 3.0 的假不匹配）。
+// 数字之外一律用原文（token_hash/alias 等）。
+func mockValueText(v any) string {
+	switch n := v.(type) {
+	case float64:
+		return strconv.FormatInt(int64(n), 10)
+	case int:
+		return strconv.FormatInt(int64(n), 10)
+	case int64:
+		return strconv.FormatInt(n, 10)
+	case string:
+		return n
+	case nil:
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
+func mockValueEq(v any, want string) bool {
+	return mockValueText(v) == want
 }
 
 // keyRow 必须用明文算 token_hash，且把 v1 的 key_index 换成 sort_order。

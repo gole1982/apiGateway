@@ -3197,15 +3197,20 @@
                         <button class="btn btn-primary" @click="setTab('playground')">⚡ Playground</button>
                     </div>
 
-                    <!-- 系统/中心互联日志（syncOnce 成败、直写成败、池冷却等） -->
+                    <!-- 系统/中心互联日志（syncOnce 成败、直写成败、数据库变更审计等） -->
                     <details class="glass-card" style="padding:12px 16px;margin-bottom:14px;" :open="systemLogOpen ? 'open' : null">
                         <summary style="cursor:pointer;font-weight:600;font-size:0.92rem;color:var(--text-secondary);" @click="systemLogOpen = !systemLogOpen">
                             ▸ 系统 / 中心互联日志
-                            <span v-if="systemLogs.length" class="u-muted-md" style="margin-left:8px;">{{ systemLogs.length }} 条</span>
+                            <span v-if="visibleSystemLogs.length" class="u-muted-md" style="margin-left:8px;">{{ visibleSystemLogs.length }} 条</span>
                         </summary>
-                        <div v-if="systemLogs.length === 0" class="u-muted" style="font-size:0.84rem;padding:8px 0;">无系统日志</div>
+                        <div style="display:flex;gap:6px;margin-top:8px;">
+                            <span class="chip" :class="{ active: systemLogFilter === '' }" @click="systemLogFilter = ''">全部</span>
+                            <span class="chip" :class="{ active: systemLogFilter === 'db' }" @click="systemLogFilter = systemLogFilter === 'db' ? '' : 'db'" title="平台/凭据/模型/接口/路由链/设置的增删改（面板、中心直写、同步应用）">数据库变更</span>
+                            <span class="chip" :class="{ active: systemLogFilter === 'center' }" @click="systemLogFilter = systemLogFilter === 'center' ? '' : 'center'">同步 / 中心</span>
+                        </div>
+                        <div v-if="visibleSystemLogs.length === 0" class="u-muted" style="font-size:0.84rem;padding:8px 0;">无系统日志</div>
                         <div v-else style="max-height:240px;overflow-y:auto;margin-top:8px;">
-                            <div v-for="l in systemLogs" :key="l.id"
+                            <div v-for="l in visibleSystemLogs" :key="l.id"
                                  style="display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.03);font-size:0.8rem;">
                                 <span style="font-family:var(--font-mono);font-size:0.72rem;color:var(--text-muted);min-width:120px;">{{ formatTime(l.created_at) }}</span>
                                 <span style="font-size:0.7rem;padding:1px 6px;border-radius:4px;min-width:48px;text-align:center;"
@@ -4851,9 +4856,14 @@
                 // 系统/中心互联日志（日志页折叠卡片）。
                 const systemLogs = ref([]);
                 const systemLogOpen = ref(false);
+                // category 过滤：db = 数据库变更审计，center = 同步/中心互联。
+                const systemLogFilter = ref('');
+                const visibleSystemLogs = computed(() => systemLogFilter.value
+                    ? systemLogs.value.filter(l => l.category === systemLogFilter.value)
+                    : systemLogs.value);
                 const loadSystemLogs = async () => {
                     try {
-                        const r = await fetch('/api/logs/system?limit=50');
+                        const r = await fetch('/api/logs/system?limit=100');
                         if (r.ok) {
                             const d = await r.json();
                             systemLogs.value = d.logs || [];
@@ -8599,7 +8609,7 @@
                     roleLabel, roleColor, tableDelta,
                     fetchSBConfig, saveSBConfig, sbNote,
                     // 系统/中心日志
-                    systemLogs, systemLogOpen, loadSystemLogs,
+                    systemLogs, systemLogOpen, systemLogFilter, visibleSystemLogs, loadSystemLogs,
                     // 代理拉取模式（auto/manual + pending + 手动拉取）
                     syncPullMode, syncPullPending, syncPulling, loadPullMode, setPullMode, manualPull,
                     pushingToCenter, pushToCenter, mergeSummaryText,

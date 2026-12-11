@@ -140,6 +140,11 @@ func (db *DB) migrateNaturalKeys() error {
 				"kept", fmt.Sprintf("%d(%s)", m.KeptID, m.KeptName),
 				"dropped", fmt.Sprintf("%d(%s)", m.DroppedID, m.DroppedName), "base_url", m.BaseURL)
 		}
+		// 迁移会改数据（合并重复行、建绑定），面板也得能看到。
+		db.AuditNote("warn", ActorLocal, fmt.Sprintf(
+			"自然键迁移已应用：凭据新建×%d 合并×%d / 绑定×%d / 模型合并×%d / 平台归一化×%d 合并×%d",
+			rep.CredentialsCreated, len(rep.CredentialsMerged), rep.BindingsCreated,
+			len(rep.RAPIsMerged), rep.PlatformsRenormalized, len(rep.PlatformsMerged)))
 	}
 	return nil
 }

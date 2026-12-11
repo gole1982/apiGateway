@@ -63,11 +63,18 @@ type Store interface {
 	SetLAPIEnabled(id int64, enabled bool) error
 	GetRAPIsForLAPI(lapiID int64) ([]models.RAPIWithPlatform, error)
 	GetLAPIRAPIMapping(lapiID int64) ([]int64, error)
-	// GetAllLAPIRAPIOrders 一次取回全部 lapi→rapi 映射（按 lapi_id, order_index 排序）。
-	// 存在意义是消掉 N+1：面板保存模型后要把该模型从其余接口里摘掉，旧实现
-	// 对每个接口单独发一次 GetLAPIRAPIMapping，中心模式下 33 个接口 = 33 次
-	// HTTPS 往返（实测单次约 1.8s），一次保存能拖到十几秒。
-	GetAllLAPIRAPIOrders() ([]db.LAPIRAPIOrder, error)
+	// GetLAPIIDsForRAPI 反查某模型挂在哪些接口上（按 lapi_id 升序）。
+	// 保存路径只需要“这个模型在哪几条链里”；旧实现拉全表接口 + 全表路由链
+	// 再遍历，中心模式下是两次全表读（各约 1 秒），而实际只需一行过滤。
+	GetLAPIIDsForRAPI(rapiID int64) ([]int64, error)
+	// GetLAPIRAPIOrdersForLAPIs 一次取回指定接口的完整路由链（按 lapi_id,
+	// order_index 排序）。与 GetLAPIIDsForRAPI 配套：先反查受影响接口，
+	// 再一条 in.(...) 查询把链读回，避免逐接口 GetLAPIRAPIMapping 的 N+1。
+	//
+	// 全表读 GetAllLAPIRAPIOrders 已从主接口移除（2026-12-12）：保存路径不再
+	// 需要它，留在接口里只会诱导新代码重走两次全表读。本地全表读取仍有
+	// *db.DB.GetAllLAPIRAPIOrders，由推送/指标直接调 db.Get()。
+	GetLAPIRAPIOrdersForLAPIs(lapiIDs []int64) ([]db.LAPIRAPIOrder, error)
 	SetLAPIRAPIOrder(lapiID int64, rapiIDs []int64) error
 	GetRAPIsForLAPIWithStats(lapiID int64) ([]db.RAPIStat, error)
 }
@@ -85,6 +92,25 @@ type ChainNodeStore interface {
 func ChainNodeStoreOf(s Store) (ChainNodeStore, bool) {
 	cns, ok := s.(ChainNodeStore)
 	return cns, ok
+}
+
+// RAPIAvailabilityStore 是“只读端点可用态”的轻量读接缝。
+//
+// 保存模型后要把端点从其他接口摘掉前，handler 只需要“改之前是不是失效”
+// 一个布尔；通用 GetRAPIByID 会顺带拉平台全部凭据 + 绑定表（中心模式下
+// 每多一次读约 1 秒）。与 ChainNodeStore 同一取向：可选接口 + StoreOf，
+// 不进主接口；未实现的 Store 由调用方退回 GetRAPIByID。
+//
+// 语义约束：与 GetRAPIByID 的 (Enabled, Available) 一致；found=false 表示行
+// 不存在（不是错误）。中心无健康态列，实现返回 available=true。
+type RAPIAvailabilityStore interface {
+	GetRAPIAvailability(id int64) (enabled, available, found bool, err error)
+}
+
+// RAPIAvailabilityStoreOf 从 Store 接缝解析轻量读实现；未实现返回 false。
+func RAPIAvailabilityStoreOf(s Store) (RAPIAvailabilityStore, bool) {
+	av, ok := s.(RAPIAvailabilityStore)
+	return av, ok
 }
 
 // *db.DB 满足接口（本地实现零包装、零行为变化）。

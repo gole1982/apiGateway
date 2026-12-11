@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -18,13 +19,33 @@ func (db *DB) GetSetting(key string) (string, error) {
 }
 
 // SetSetting 写入一条设置（upsert）。
+//
+// 同步内部记账键（待同步版本、脏标记、合并摘要、中心快照备份）不审计：
+// 它们每轮同步都写，记下来只会把真正的配置变更淹掉；值本身也多为内部状态/
+// 大块密文。其余键（日志级别、中心接入配置、拉取模式等）记一条“设置已改”，
+// 只记 key 不记 value —— 里面可能是密钥。
 func (db *DB) SetSetting(key, value string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	_, err := db.conn.Exec(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		key, value, time.Now())
-	return err
+	if err != nil {
+		return err
+	}
+	if !isSyncBookkeepingKey(key) {
+		db.AuditChange(OpUpdate, "settings", ActorLocal, 0, "key="+key)
+	}
+	return nil
+}
+
+// isSyncBookkeepingKey 报告该 settings 键是否属于同步内部记账（不入审计）。
+func isSyncBookkeepingKey(key string) bool {
+	switch key {
+	case "pending_remote_version", "center_backup_latest":
+		return true
+	}
+	return strings.HasPrefix(key, "sync_last_merge") || strings.HasPrefix(key, "sync_dirty")
 }
 
 // SystemLogRow 是一条系统/中心互联日志。

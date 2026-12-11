@@ -10,6 +10,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -392,18 +393,26 @@ func (db *DB) SetPlatformKeys(platformID int64, keys []models.PlatformKey) error
 		}
 	}
 
+	removed := 0
 	for id := range exist {
 		if !keep[id] {
 			if _, err := tx.Exec(`DELETE FROM credential WHERE id = ?`, id); err != nil {
 				return err
 			}
+			removed++
 		}
 	}
 
 	if err := refreshKeyIDsForPlatformTx(tx, platformID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpKeys, "credential", ActorLocal, 0,
+		auditDetail("platform="+strconv.FormatInt(platformID, 10),
+			"keys="+strconv.Itoa(len(keys)), "removed="+strconv.Itoa(removed)))
+	return nil
 }
 
 // AddPlatformKey appends a credential to a platform. 新 key 只并入**一条绑定
@@ -460,6 +469,8 @@ func (db *DB) AddPlatformKey(k *models.PlatformKey) error {
 	}
 	k.ID = id
 	k.KeyIndex = cnt - 1
+	db.AuditChange(OpKeys, "credential", ActorLocal, id,
+		auditDetail("platform="+strconv.FormatInt(k.PlatformID, 10), "label="+k.Label))
 	return nil
 }
 
@@ -480,7 +491,11 @@ func (db *DB) UpdatePlatformKey(k *models.PlatformKey) error {
 		WHERE id = ?
 	`, enc, tokenHashArg(k.Token), k.Label, boolToInt(k.Enabled),
 		expiresArg(k.ExpiresAt), boolToInt(k.IsFree), k.ID)
-	return wrapCredErr(err)
+	if err := wrapCredErr(err); err != nil {
+		return err
+	}
+	db.AuditChange(OpKeys, "credential", ActorLocal, k.ID, auditDetail("label="+k.Label, fmt.Sprintf("enabled=%t", k.Enabled)))
+	return nil
 }
 
 // ============ Token Cache ============
@@ -758,5 +773,10 @@ func (db *DB) DeletePlatformKey(keyID int64) error {
 	if err := refreshKeyIDsForPlatformTx(tx, platformID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.AuditChange(OpKeys, "credential", ActorLocal, keyID,
+		"platform="+strconv.FormatInt(platformID, 10))
+	return nil
 }
