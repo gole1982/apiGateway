@@ -124,6 +124,53 @@ func markEdgeDirty(reason string) {
 	onEdgeDirty(reason)
 }
 
+// ---------------------------------------------------------------------------
+// saveScope：把一次复合保存内的多次"写后拉回"合并成一次。
+//
+// 问题：管理模式（直写中心）下，Store 每次成功写都会同步跑一次
+// syncOnce(true) —— 全量拉中心 bundle 并 apply。而一次面板保存往往包含
+// 多次写：UpdateRAPI + SetLAPIRAPIOrder（可能多次）+ UpdateLAPI…… 每次
+// 都拉一遍全量包（实测约 1s，包越大越慢），保存就被拖成十几秒。
+//
+// 做法：进入作用域时置抑制标记，期间 changed() 只置 pending 不拉回；
+// 离开作用域时若有 pending，补一次拉回。语义不变（最终仍与中心一致），
+// 只是把 N 次全量拉回压成 1 次。
+//
+// 只影响"写后立即拉回"这一条路径；脏标记、探测、回推都不受影响。
+var (
+	saveScopeDepth   atomic.Int32
+	saveScopePending atomic.Bool
+	saveScopeMu      sync.Mutex
+)
+
+// beginSaveScope 进入一次复合保存作用域。返回的函数负责退出并（必要时）
+// 补一次拉回。必须成对调用，通常写成 defer endSaveScope()。
+func beginSaveScope() func() {
+	saveScopeDepth.Add(1)
+	return func() {
+		if saveScopeDepth.Add(-1) > 0 {
+			return // 还有外层作用域，交给最外层收尾
+		}
+		if !saveScopePending.Swap(false) {
+			return
+		}
+		// 补一次拉回，让本地镜像与中心对齐（与逐次拉回最终状态一致）。
+		saveScopeMu.Lock()
+		defer saveScopeMu.Unlock()
+		_ = syncOnce(true)
+	}
+}
+
+// noteSaveScopeWrite 由 changed() 调用：作用域内只记 pending，不立即拉回。
+// 返回 true 表示调用方应跳过本次拉回。
+func noteSaveScopeWrite() bool {
+	if saveScopeDepth.Load() <= 0 {
+		return false
+	}
+	saveScopePending.Store(true)
+	return true
+}
+
 // probeCenterWritability 探测中心 key 是否可写（管理端级别）。
 // key/URL 优先用面板保存的，其次用运行时同步配置。返回 (writable, url, key)。
 // 失败/只读一律 writable=false，不抛错（调用方按只读处理即可）。

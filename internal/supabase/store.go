@@ -131,6 +131,11 @@ func (s *Store) changed() {
 	}
 }
 
+// Changed 供 service 层在一次复合保存结束后显式触发一次镜像刷新
+// （见 service 的 saveScope）。Store 内部每次写仍会调 changed()，
+// 但 saveScope 会在作用域内抑制它们，只留最后这一次。
+func (s *Store) Changed() { s.changed() }
+
 // wrapCredErr 把 token_hash 唯一冲突翻成可读中文，与本地 *db.DB 的
 // wrapCredErr 同文案。v2 起凭据按 token 内容全局唯一（v1 允许同一 token
 // 挂在多个平台），所以"换平台重复添加同一 token"从静默成功变成 409 ——
@@ -1069,6 +1074,38 @@ func (s *Store) GetLAPIRAPIMapping(lapiID int64) ([]int64, error) {
 	return out, nil
 }
 
+// GetAllLAPIRAPIOrders 一次取回全部路由链映射，消掉逐接口查询的 N+1。
+// 中心模式下这是唯一能一次拿全的方式（PostgREST 无 join 聚合，但整表很小）。
+func (s *Store) GetAllLAPIRAPIOrders() ([]db.LAPIRAPIOrder, error) {
+	rows, err := s.callList(tblOrder, "select=lapi_id,rapi_id,rapi_muid,order_index&order=lapi_id.asc,order_index.asc")
+	if err != nil {
+		// 中心尚未升级到 v3（无 rapi_muid 列）时退回不带该列的查询，
+		// 否则整次读取失败会让保存直接报错。
+		rows, err = s.callList(tblOrder, "select=lapi_id,rapi_id,order_index&order=lapi_id.asc,order_index.asc")
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := make([]db.LAPIRAPIOrder, 0, len(rows))
+	for _, r := range rows {
+		var o db.LAPIRAPIOrder
+		if f, ok := r["lapi_id"].(float64); ok {
+			o.LapiID = int64(f)
+		}
+		if f, ok := r["rapi_id"].(float64); ok {
+			o.RAPIID = int64(f)
+		}
+		if f, ok := r["order_index"].(float64); ok {
+			o.Order = int(f)
+		}
+		if v, ok := r["rapi_muid"].(string); ok {
+			o.RAPIMUID = v
+		}
+		out = append(out, o)
+	}
+	return out, nil
+}
+
 func (s *Store) GetRAPIsForLAPI(lapiID int64) ([]models.RAPIWithPlatform, error) {
 	ids, err := s.GetLAPIRAPIMapping(lapiID)
 	if err != nil {
@@ -1077,30 +1114,22 @@ func (s *Store) GetRAPIsForLAPI(lapiID int64) ([]models.RAPIWithPlatform, error)
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	byID := map[int64]*models.RAPIWithPlatform{}
-	for i := range ids {
-		wp, err := s.getRAPIByIDNoBindings(ids[i])
-		if err != nil {
-			return nil, err
-		}
-		if wp != nil {
-			byID[wp.ID] = wp
-		}
+	// 一次拉全量端点（listRAPIs 内部已并发 4 路），再按链顺序挑。
+	// 旧实现是逐条 getRAPIByIDNoBindings —— 每个节点一次 HTTPS 往返，
+	// 实测 2 个节点就要 3.4s；面板 loadLapis 对每个接口都调一次本方法，
+	// 33 个接口叠加起来就是接口页长时间空白的主因。
+	all, err := s.listRAPIs("")
+	if err != nil {
+		return nil, err
 	}
-	// 整链只拉一次绑定表（v2），逐个填 KeyIDs。
-	if len(byID) > 0 {
-		binds, err := s.bindingsByRAPI()
-		if err != nil {
-			return nil, err
-		}
-		for id, wp := range byID {
-			wp.KeyIDs = binds[id]
-		}
+	byID := make(map[int64]models.RAPIWithPlatform, len(all))
+	for _, wp := range all {
+		byID[wp.ID] = wp
 	}
 	out := make([]models.RAPIWithPlatform, 0, len(ids))
 	for _, id := range ids { // 保持路由链顺序
 		if wp, ok := byID[id]; ok {
-			out = append(out, *wp)
+			out = append(out, wp)
 		}
 	}
 	return out, nil

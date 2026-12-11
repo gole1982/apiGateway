@@ -63,6 +63,11 @@ type Store interface {
 	SetLAPIEnabled(id int64, enabled bool) error
 	GetRAPIsForLAPI(lapiID int64) ([]models.RAPIWithPlatform, error)
 	GetLAPIRAPIMapping(lapiID int64) ([]int64, error)
+	// GetAllLAPIRAPIOrders 一次取回全部 lapi→rapi 映射（按 lapi_id, order_index 排序）。
+	// 存在意义是消掉 N+1：面板保存模型后要把该模型从其余接口里摘掉，旧实现
+	// 对每个接口单独发一次 GetLAPIRAPIMapping，中心模式下 33 个接口 = 33 次
+	// HTTPS 往返（实测单次约 1.8s），一次保存能拖到十几秒。
+	GetAllLAPIRAPIOrders() ([]db.LAPIRAPIOrder, error)
 	SetLAPIRAPIOrder(lapiID int64, rapiIDs []int64) error
 	GetRAPIsForLAPIWithStats(lapiID int64) ([]db.RAPIStat, error)
 }

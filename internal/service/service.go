@@ -414,6 +414,12 @@ func (s *Service) Run() error {
 			URL:        cfg.Management.SupabaseURL,
 			ServiceKey: cfg.Management.ServiceKey,
 		}, func() {
+			// 复合保存作用域内只记 pending，由作用域退出时补一次全量拉回。
+			// 否则一次保存里的多次写会各拉一遍全量 bundle（实测约 1s/次），
+			// 保存被拖到十几秒。见 sync_dirty.go 的 saveScope。
+			if noteSaveScopeWrite() {
+				return
+			}
 			mgmtMu.Lock()
 			defer mgmtMu.Unlock()
 			_ = syncOnce(true) // 写后立即拉回（强制 apply），管理机本地镜像即时一致
@@ -456,6 +462,10 @@ func (s *Service) Run() error {
 				URL:        sbURL,
 				ServiceKey: sbKey,
 			}, func() {
+				// 同 [management] 分支：复合保存内只记 pending，退出作用域时补一次。
+				if noteSaveScopeWrite() {
+					return
+				}
 				mgmtMu.Lock()
 				defer mgmtMu.Unlock()
 				_ = syncOnce(true) // 写后立即拉回，本地镜像即时一致
@@ -951,7 +961,11 @@ func createWebHandler() http.Handler {
 			// 新建默认启用：关闭是显式运维动作，走 toggle/编辑页。
 			rapi.Enabled = true
 			rapi.Available = true
+			// 一次新增包含多次写（CreateRAPI + 自动映射的 SetLAPIRAPIOrder 等），
+			// 包进 saveScope 让写后拉回只跑一次，而不是每写一次拉一遍全量。
+			endScope := beginSaveScope()
 			if err := store.A().CreateRAPI(&rapi); err != nil {
+				endScope()
 				logger.DefaultConsole().Error("service", "[API] CreateRAPI failed",
 					"alias", rapi.Alias, "platform_id", rapi.PlatformID, "error", err.Error())
 				writeJSONError(w, 500, err)
@@ -961,6 +975,7 @@ func createWebHandler() http.Handler {
 				"id", rapi.ID, "alias", rapi.Alias, "model", rapi.Model, "platform_id", rapi.PlatformID)
 			// Auto-map: if model identity matches a LAPI, add to its routing chain
 			syncRAPILAPIMapping(&rapi)
+			endScope()
 			w.Write([]byte(`{"success":true}`))
 
 		case http.MethodPut:
@@ -994,12 +1009,17 @@ func createWebHandler() http.Handler {
 			if prev, err := store.A().GetRAPIByID(rapi.ID); err == nil && prev != nil {
 				wasUnavailable = prev.Enabled && !prev.Available
 			}
+			// 一次编辑包含多次写（UpdateRAPI + 自动映射的 SetLAPIRAPIOrder 等），
+			// 包进 saveScope 让写后拉回只跑一次。
+			endScope := beginSaveScope()
 			if err := store.A().UpdateRAPI(&rapi); err != nil {
+				endScope()
 				writeJSONError(w, 500, err)
 				return
 			}
 			// 身份字段可能刚被改过：按新四段重新挂接口，旧接口该摘的摘。
 			syncRAPILAPIMapping(&rapi)
+			endScope()
 			if wasUnavailable {
 				// 重探测放后台：上游探测（多格式 × 多候选 URL，超时可达数十秒）
 				// 不能挡住保存响应，否则纯改名也要等很久。用独立 context，
@@ -2067,6 +2087,9 @@ func createWebHandler() http.Handler {
 		// Create RAPIs
 		created := make([]map[string]interface{}, 0)
 		var errors []string
+		// 批量导入是复合保存的最坏情况：N 个模型 × (CreateRAPI + 自动映射多次写)，
+		// 不抑制的话每个模型都要拉一遍全量 bundle。整批包进一个 saveScope。
+		endScope := beginSaveScope()
 		for _, modelName := range req.Models {
 			modelName = strings.TrimSpace(modelName)
 			// Alias is lowercase for matching; Model preserves original casing from
@@ -2099,6 +2122,7 @@ func createWebHandler() http.Handler {
 
 		logger.DefaultConsole().Info("service", "[BATCH] RAPIs created",
 			"count", len(created), "platform", platform.Name, "formats", formatsJSON)
+		endScope()
 		resp, _ := json.Marshal(map[string]interface{}{
 			"success":        true,
 			"created":        len(created),
@@ -3289,14 +3313,25 @@ func detachRAPIFromOtherLAPIs(rapiID, keepLAPIID int64) {
 		logger.DefaultConsole().Error("service", "[AUTO-MAP] list lapis failed", "error", err.Error())
 		return
 	}
+	// 一次取回全部路由链，按 lapi_id 归拢。
+	// 旧实现是"每个接口发一次 GetLAPIRAPIMapping"，中心模式下 33 个接口 =
+	// 33 次 HTTPS 往返（实测单次约 1.8s），一次保存能拖到十几秒。整表很小，
+	// 一次拿全再在内存里分组，往返从 N 降到 1。
+	allOrders, err := store.A().GetAllLAPIRAPIOrders()
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] list all chains failed", "error", err.Error())
+		return
+	}
+	chainByLAPI := make(map[int64][]int64, len(lapis))
+	for _, o := range allOrders {
+		chainByLAPI[o.LapiID] = append(chainByLAPI[o.LapiID], o.RAPIID)
+	}
+
 	for i := range lapis {
 		if lapis[i].ID == keepLAPIID {
 			continue
 		}
-		ids, err := store.A().GetLAPIRAPIMapping(lapis[i].ID)
-		if err != nil {
-			continue
-		}
+		ids := chainByLAPI[lapis[i].ID]
 		kept := make([]int64, 0, len(ids))
 		removed := false
 		for _, id := range ids {
