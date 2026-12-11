@@ -961,7 +961,11 @@ func activateCenter(sbURL, sbKey string) (string, error) {
 			URL:        sbURL,
 			ServiceKey: sbKey,
 		}, func() {
-			_ = syncOnce(true) // 写后立即拉回，本地镜像即时一致
+			// 写后镜像刷新异步合并（同启动路径），保存不等全量拉回。
+			if noteSaveScopeWrite() {
+				return
+			}
+			scheduleMirrorRefresh()
 		})
 		if nerr != nil {
 			return role, nerr

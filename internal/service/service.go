@@ -406,23 +406,21 @@ func (s *Service) Run() error {
 
 	// 中心配置同步（读路径）+ 管理模式（写路径）。
 	// 转发机配 [sync]（只读拉取）；管理机配 [management]（定义类 CRUD 直写中心，
-	// 写成功后立即拉回刷新本地镜像；拉取配置由 [management] 派生）。
+	// 写后由后台 worker 刷新本地镜像；拉取配置由 [management] 派生）。
 	syncCfg := cfg.Sync
 	if cfg.Management.Configured() {
-		var mgmtMu sync.Mutex
 		sup, err := supabase.New(supabase.Config{
 			URL:        cfg.Management.SupabaseURL,
 			ServiceKey: cfg.Management.ServiceKey,
 		}, func() {
-			// 复合保存作用域内只记 pending，由作用域退出时补一次全量拉回。
-			// 否则一次保存里的多次写会各拉一遍全量 bundle（实测约 1s/次），
-			// 保存被拖到十几秒。见 sync_dirty.go 的 saveScope。
+			// 写后镜像刷新一律异步：保存只等中心写入本身，不等全量拉回。
+			// 作用域内只记 pending，退出时由 worker 合并执行；作用域外
+			// （单次写）同样交给 worker，避免任何一次写阻塞在 O(全局) 拉回上。
+			// 见 sync_dirty.go 的 saveScope / scheduleMirrorRefresh。
 			if noteSaveScopeWrite() {
 				return
 			}
-			mgmtMu.Lock()
-			defer mgmtMu.Unlock()
-			_ = syncOnce(true) // 写后立即拉回（强制 apply），管理机本地镜像即时一致
+			scheduleMirrorRefresh()
 		})
 		if err != nil {
 			logger.DefaultConsole().Error("service", "[MGMT] invalid [management] config, falling back to local store",
@@ -457,18 +455,15 @@ func (s *Service) Run() error {
 	// 同步循环与仪表盘 sync-center 卡都与 sb-config 页一致（否则卡显示未连接）。
 	if !manageMode.Load() {
 		if sbURL, sbKey, ok := loadSavedSBConfig(); ok {
-			var mgmtMu sync.Mutex
 			sup, err := supabase.New(supabase.Config{
 				URL:        sbURL,
 				ServiceKey: sbKey,
 			}, func() {
-				// 同 [management] 分支：复合保存内只记 pending，退出作用域时补一次。
+				// 同 [management] 分支：写后镜像刷新异步合并，保存不等全量拉回。
 				if noteSaveScopeWrite() {
 					return
 				}
-				mgmtMu.Lock()
-				defer mgmtMu.Unlock()
-				_ = syncOnce(true) // 写后立即拉回，本地镜像即时一致
+				scheduleMirrorRefresh()
 			})
 			if err != nil {
 				logger.DefaultConsole().Error("service", "[MGMT] saved sb-config invalid, falling back to local store",

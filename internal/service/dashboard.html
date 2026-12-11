@@ -5220,7 +5220,7 @@
                             lapi._nodes = lapiNodesModal.nodes.map(n => ({ ...n }));
                             showToast('成功', '自定义接口调用节点已更新', 'success');
                             closeLapiNodesModal();
-                            refreshData();
+                            refreshAfterSave('lapi-chain');
                         } else {
                             const d = await r.json().catch(() => ({}));
                             showToast('保存失败', d.error || `服务器返回 ${r.status}`, 'error');
@@ -5892,7 +5892,7 @@
                                 ? `Key #${keyModal.item.key_index} 属性已更新`
                                 : 'Key 已添加。可用「发现模型」拉取上游目录。', 'success');
                             closeKeyModal();
-                            refreshData();
+                            refreshAfterSave('key');
                             return saved;
                         } else {
                             const err = await r.json().catch(() => ({}));
@@ -6392,6 +6392,9 @@
 
                 // ---- 新增向导（链式）：平台 → 密钥 → 模型，＋新增 启动，各弹窗「下一步」串联 ----
 
+                // refreshData 是"全量刷新"（切页/手动刷新用）。
+                // 保存后不要用它——它会无条件拉 stats/unread/blocks/keys 再加当前页，
+                // 中心模式下每个请求约 1s，保存后白等 2-3 秒。保存请用 refreshAfterSave。
                 const refreshData = () => {
                     loadStats();
                     loadUnread();
@@ -6418,6 +6421,32 @@
                         fetchSBConfig();
                         fetchSyncCenter();
                         loadPullMode();
+                    }
+                };
+
+                // refreshAfterSave 只刷"这次保存真正影响到的列表"，不再全量拉。
+                // 中心模式下每个列表请求都是一次往返，保存后只该等必要的那一个。
+                //   scope: 'rapi' | 'platform' | 'key' | 'lapi' | 'lapi-chain' | 'all'
+                const refreshAfterSave = (scope) => {
+                    switch (scope) {
+                        case 'rapi':
+                            loadRapis();
+                            if (activeTab.value === 'lapis') loadLapis();
+                            break;
+                        case 'platform':
+                            loadPlatforms();
+                            if (activeTab.value === 'rapis' || activeTab.value === 'keys') loadRapis();
+                            break;
+                        case 'key':
+                            loadKeys();
+                            if (activeTab.value === 'rapis') loadRapis();
+                            break;
+                        case 'lapi':
+                        case 'lapi-chain':
+                            loadLapis();
+                            break;
+                        default:
+                            refreshData();
                     }
                 };
 
@@ -6635,7 +6664,7 @@
                         }
                         const saved = await r.json().catch(() => ({}));
                         showToast('成功', '平台配置已成功保存', 'success');
-                        refreshData();
+                        refreshAfterSave('platform');
                         closePlatformModal();
                         return saved;
                     } catch (e) {
@@ -7121,7 +7150,7 @@
                             const saved = await r.json().catch(() => ({}));
                             showToast('成功', '模型接口映射配置已保存', 'success');
                             closeRapiModal();
-                            refreshData();
+                            refreshAfterSave('rapi');
                             return saved;
                         } else {
                             const data = await r.json().catch(() => ({}));
@@ -7211,7 +7240,7 @@
                             }
                             lapiModal.fromRapiId = 0;
                             closeLapiModal();
-                            refreshData();
+                            refreshAfterSave('lapi');
                         }
                     } catch (e) {}
                 };
@@ -7388,7 +7417,7 @@
                             const targetAlias = targetLapi?.alias || String(lapiId);
                             showToast('成功', `模型 ${addToLapiModal.rapi.alias} 已追加到 ${targetAlias}`, 'success');
                             closeAddToLapiModal();
-                            refreshData();
+                            refreshAfterSave('lapi-chain');
                         } else {
                             const err = await r.json().catch(() => ({}));
                             showToast('追加失败', err.error || '服务器返回错误', 'error');
@@ -7409,7 +7438,7 @@
                         if (r.ok) {
                             showToast('成功', '本地接口路由负载顺序已更新', 'success');
                             closeLapiRoutesModal();
-                            refreshData();
+                            refreshAfterSave('lapi-chain');
                         }
                     } catch (e) {}
                 };
@@ -8551,6 +8580,7 @@
                     fmtNum,
                     fmtRelTime,
                     refreshData,
+                    refreshAfterSave,
                     refreshMenuOpen, doRefreshCenter, doRefreshEdge, doRefreshCompare,
                     addChain, startAddChain, endAddChain, chainNextPlatform, chainNextKey, chainNextRapi,
                     insightData, rapiUtilization, fmtCountdown,

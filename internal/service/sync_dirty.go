@@ -125,26 +125,33 @@ func markEdgeDirty(reason string) {
 }
 
 // ---------------------------------------------------------------------------
-// saveScope：把一次复合保存内的多次"写后拉回"合并成一次。
+// saveScope：写后镜像刷新改为**异步合并**，保存不再等全量拉回。
 //
-// 问题：管理模式（直写中心）下，Store 每次成功写都会同步跑一次
-// syncOnce(true) —— 全量拉中心 bundle 并 apply。而一次面板保存往往包含
-// 多次写：UpdateRAPI + SetLAPIRAPIOrder（可能多次）+ UpdateLAPI…… 每次
-// 都拉一遍全量包（实测约 1s，包越大越慢），保存就被拖成十几秒。
+// 问题：管理模式（直写中心）下，Store 每次成功写都同步跑一次
+// syncOnce(true) —— 拉整个中心 bundle 并 apply。一次保存含多次写
+// （UpdateRAPI + SetLAPIRAPIOrder 多次 + 自动映射），每次都拉一遍。
+// 即使把 N 次压成 1 次，**每次保存仍要等一次全量拉回**——配置越大越慢，
+// 这是 O(全局) 的阻塞，不可接受。
 //
-// 做法：进入作用域时置抑制标记，期间 changed() 只置 pending 不拉回；
-// 离开作用域时若有 pending，补一次拉回。语义不变（最终仍与中心一致），
-// 只是把 N 次全量拉回压成 1 次。
+// 做法：写成功后只置一个"待刷新"标记，由单个后台 worker 合并执行。
+// 保存响应只等中心写入本身（几百毫秒），镜像在后台收敛。
 //
-// 只影响"写后立即拉回"这一条路径；脏标记、探测、回推都不受影响。
+// 为什么安全：
+//   - 面板读的是 store.A()，管理模式下就是中心（supabase.Store），
+//     保存后立刻读到最新值，不依赖本地镜像。
+//   - 本地 SQLite 镜像是网关运行时的缓存（调度器/热路径）。它晚一两秒
+//     收敛不影响正确性：期间网关按旧配置路由，与"中心已改、镜像未同步"
+//     这个短暂窗口等价，且周期轮询本来就有同样的窗口。
+//   - worker 合并：刷新期间又有写，则本轮结束后再跑一轮，不丢更新。
 var (
 	saveScopeDepth   atomic.Int32
 	saveScopePending atomic.Bool
-	saveScopeMu      sync.Mutex
+	// mirrorRefreshRunning 保证同一时刻只有一个后台刷新在跑。
+	mirrorRefreshRunning atomic.Bool
 )
 
-// beginSaveScope 进入一次复合保存作用域。返回的函数负责退出并（必要时）
-// 补一次拉回。必须成对调用，通常写成 defer endSaveScope()。
+// beginSaveScope 进入一次复合保存作用域。返回的函数负责退出并调度一次
+// 异步镜像刷新（若有写）。必须成对调用，通常写成 defer endSaveScope()。
 func beginSaveScope() func() {
 	saveScopeDepth.Add(1)
 	return func() {
@@ -154,21 +161,35 @@ func beginSaveScope() func() {
 		if !saveScopePending.Swap(false) {
 			return
 		}
-		// 补一次拉回，让本地镜像与中心对齐（与逐次拉回最终状态一致）。
-		saveScopeMu.Lock()
-		defer saveScopeMu.Unlock()
-		_ = syncOnce(true)
+		scheduleMirrorRefresh()
 	}
 }
 
 // noteSaveScopeWrite 由 changed() 调用：作用域内只记 pending，不立即拉回。
-// 返回 true 表示调用方应跳过本次拉回。
+// 返回 true 表示调用方应跳过本次同步拉回。
 func noteSaveScopeWrite() bool {
 	if saveScopeDepth.Load() <= 0 {
 		return false
 	}
 	saveScopePending.Store(true)
 	return true
+}
+
+// scheduleMirrorRefresh 在后台刷新本地镜像，不阻塞调用方。
+//
+// 单飞（single-flight）：已有刷新在跑时只置 pending，等它跑完再补一轮。
+// 这样连续保存不会堆积成 N 次全量拉回，也不会互相覆盖。
+func scheduleMirrorRefresh() {
+	saveScopePending.Store(true)
+	if !mirrorRefreshRunning.CompareAndSwap(false, true) {
+		return // 已有 worker 在跑，它会看到 pending 并补跑
+	}
+	go func() {
+		defer mirrorRefreshRunning.Store(false)
+		for saveScopePending.Swap(false) {
+			_ = syncOnce(true)
+		}
+	}()
 }
 
 // probeCenterWritability 探测中心 key 是否可写（管理端级别）。
