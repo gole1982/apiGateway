@@ -161,6 +161,20 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 	st.Version = env.Version
 
 	// ---- 1. platform：按 base_url upsert（v2 业务键，镜像 idx_platform_base_url）----
+	// 先读回现有行算签名：apply 会把每行原样重写一遍，按 SQL 行数记 delta 会把
+	// 每轮同步都报成“平台全变了”（见 bundle_apply_diff.go）。
+	prevPlatSig := make(map[string]string, len(b.Platforms))
+	if prev, perr := loadPrevRows(tx, `
+		SELECT base_url, name, token, enabled, notes, supported_formats,
+		       format_endpoints, custom_headers, login_account, sort_order
+		FROM platform`); perr != nil {
+		return fmt.Errorf("scan platforms for delta: %w", perr)
+	} else {
+		for _, row := range prev {
+			prevPlatSig[anyText(row[0])] = rowSig(row[1], plainTokenOf(row[2]), row[3], row[4],
+				row[5], row[6], row[7], row[8], row[9])
+		}
+	}
 	platID := make(map[string]int64, len(b.Platforms))
 	id2BaseURL := make(map[int64]string, len(b.Platforms))
 	for _, p := range b.Platforms {
@@ -190,7 +204,10 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 				p.SortOrder, now, id); err != nil {
 				return fmt.Errorf("update platform %q: %w", p.Name, err)
 			}
-			st.Platform.Updated++
+			if prevPlatSig[p.BaseURL] != platSig(p.Name, p.Token, b2i(p.Enabled), p.Notes,
+				p.SupportedFormats, p.FormatEndpoints, p.CustomHeaders, p.LoginAccount, p.SortOrder) {
+				st.Platform.Updated++
+			}
 		case errors.Is(err, sql.ErrNoRows):
 			res, err := tx.Exec(`INSERT INTO platform
 					(name, base_url, token, last_token_fetch, enabled, available, notes,
@@ -251,6 +268,20 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 	// ---- 2. credential：按 token_hash upsert（v2 业务键，镜像 idx_credential_token_hash）----
 	// 归属平台取契约里的 platform_base_url（本地 credential.platform_id 是权威）；
 	// 平台内轮换序号取契约里的 sort_order。两者都是普通属性，身份只由 token_hash 决定。
+	prevCredSig := make(map[string]string, len(b.Credentials))
+	if prev, perr := loadPrevRows(tx, `
+		SELECT token_hash, platform_id, token, label, enabled, sort_order, is_free
+		FROM credential WHERE token_hash IS NOT NULL`); perr != nil {
+		return fmt.Errorf("scan credentials for delta: %w", perr)
+	} else {
+		for _, row := range prev {
+			hash := strings.TrimSpace(anyText(row[0]))
+			if hash == "" {
+				continue
+			}
+			prevCredSig[hash] = rowSig(row[1], plainTokenOf(row[2]), row[3], row[4], row[5], row[6])
+		}
+	}
 	credLocalID := make(map[string]int64, len(b.Credentials))
 	credSeen := make(map[string]struct{}, len(b.Credentials))
 	for _, k := range b.Credentials {
@@ -283,7 +314,9 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 				k.ExpiresAt, b2i(k.IsFree), now, id); err != nil {
 				return wrapCredErr(fmt.Errorf("update credential %s: %w", hash, err))
 			}
-			st.Credential.Updated++
+			if prevCredSig[hash] != credSig(pid, plainToken, k.Label, b2i(k.Enabled), k.SortOrder, b2i(k.IsFree)) {
+				st.Credential.Updated++
+			}
 		case errors.Is(err, sql.ErrNoRows):
 			res, err := tx.Exec(`INSERT INTO credential
 					(platform_id, sort_order, token_hash, token, label, enabled,
@@ -353,6 +386,29 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 		credIDsByEP[ek] = append(credIDsByEP[ek], cid)
 	}
 
+	// 端点差量：按 muid 与自然键 (platform_id, model) 两套索引取现有签名。
+	prevRapiByMUID := make(map[string]string, len(b.RAPIs))
+	prevRapiByNatural := make(map[string]string, len(b.RAPIs))
+	if prev, perr := loadPrevRows(tx, `
+		SELECT muid, platform_id, model, alias, enabled, base_cost, high_cost,
+		       rpm_limit, rph_limit, rpd_limit, tpm_limit, tph_limit, tpd_limit,
+		       time_period_rules, supported_formats, custom_headers, source,
+		       series, model_name, version, vendor, suffix, notes, sort_order
+		FROM rapi`); perr != nil {
+		return fmt.Errorf("scan rapis for delta: %w", perr)
+	} else {
+		for _, row := range prev {
+			// 列序与 rapiSig 一致：muid 排最后（SELECT 里它排第一）。
+			sig := rowSig(row[1], row[2], row[3], row[4], row[5], row[6], row[7],
+				row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15],
+				row[16], row[17], row[18], row[19], row[20], row[21], row[22], row[23], row[0])
+			if m := anyText(row[0]); m != "" {
+				prevRapiByMUID[m] = sig
+			}
+			prevRapiByNatural[anyText(row[1])+"\x1f"+anyText(row[2])] = sig
+		}
+	}
+
 	rapiSeen := make(map[epKey]struct{}, len(b.RAPIs))
 	rapiIDByEP := make(map[epKey]int64, len(b.RAPIs))
 	rapiIDByMUID := make(map[string]int64, len(b.RAPIs))
@@ -376,6 +432,14 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 		// 撞号（同 MUID 不同自然键已占本地另一行）→ 重新生成来者：
 		// MUID 是端侧生成的全局唯一 ID，冲突说明两端各自生成过，保身份、换号。
 		muid := strings.TrimSpace(r.MUID)
+		// 中心值对应的完整签名：与上面 SELECT 的列序一致（末位 muid 会被
+		// MUID 撞号重新生成的情况覆盖）。
+		wantSig := func(m string) string {
+			return rapiSig(pid, r.Model, r.Alias, b2i(r.Enabled), r.BaseCost, r.HighCost,
+				r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
+				r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders, r.Source,
+				r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix, r.Notes, r.SortOrder, m)
+		}
 		var id int64
 		var err error
 		if muid != "" {
@@ -402,7 +466,9 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 				if _, err = tx.Exec(`UPDATE lapi_rapi_order SET rapi_muid = ? WHERE rapi_id = ?`, muid, id); err != nil {
 					return fmt.Errorf("touch lapi_rapi_order muid %s: %w", muid, err)
 				}
-				st.RAPI.Updated++
+				if prevRapiByMUID[muid] != wantSig(muid) {
+					st.RAPI.Updated++
+				}
 				goto rapiBound
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
@@ -431,7 +497,9 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 					r.Notes, r.SortOrder, muid, now, id); err != nil {
 					return fmt.Errorf("update rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
 				}
-				st.RAPI.Updated++
+				if prevRapiByNatural[anyText(pid)+"\x1f"+r.Model] != wantSig(muid) {
+					st.RAPI.Updated++
+				}
 				goto rapiBound
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
@@ -479,7 +547,10 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 			st.RAPI.Inserted++
 		} else {
 			// v2 回退：无 MUID 的行按自然键 upsert（中心未回填 MUID 的旧数据）。
-			err = tx.QueryRow(`SELECT id FROM rapi WHERE platform_id=? AND model=?`, pid, r.Model).Scan(&id)
+			// 这行自己的 muid 要保持原样，签名比对得用它（不是中心的空值）。
+			var rowMUID string
+			err = tx.QueryRow(`SELECT id, COALESCE(muid, '') FROM rapi WHERE platform_id=? AND model=?`, pid, r.Model).
+				Scan(&id, &rowMUID)
 			switch {
 			case err == nil:
 				// model 是键，不更新它；alias 随中心覆盖为最新显示名
@@ -498,6 +569,10 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 					r.Source, r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix,
 					r.Notes, r.SortOrder, now, id); err != nil {
 					return fmt.Errorf("update rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
+				}
+				// 这条路径不改 muid（保持行现有值），所以签名里用行里那个值。
+				if prevRapiByNatural[anyText(pid)+"\x1f"+r.Model] != wantSig(rowMUID) {
+					st.RAPI.Updated++
 				}
 			case errors.Is(err, sql.ErrNoRows):
 				res, ierr := tx.Exec(`INSERT INTO rapi
@@ -575,8 +650,18 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 
 	// ---- 4. lapi：按 alias upsert ----
 	// v3：中心 bundle 只含 auto 接口（custom 已在导出/合并侧过滤）；本地已有的
-	// custom 同名接口不在中心包里，下面的"删除中心已不存在的 lapi"必须跳过它们，
+	// custom 同名接口不在中心包里，下面的“删除中心已不存在的 lapi”必须跳过它们，
 	// 否则手工接口会被每轮同步删掉。
+	prevLapiSig := make(map[string]string, len(b.LAPIs))
+	if prev, perr := loadPrevRows(tx, `
+		SELECT alias, notes, enabled, vendor, series, model_name, version, suffix, source
+		FROM lapi`); perr != nil {
+		return fmt.Errorf("scan lapis for delta: %w", perr)
+	} else {
+		for _, row := range prev {
+			prevLapiSig[anyText(row[0])] = rowSig(row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8])
+		}
+	}
 	lapiID := make(map[string]int64, len(b.LAPIs))
 	for _, l := range b.LAPIs {
 		var id int64
@@ -589,7 +674,9 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 				l.ModelName, l.Version, l.Suffix, id); err != nil {
 				return fmt.Errorf("update lapi %q: %w", l.Alias, err)
 			}
-			st.LAPI.Updated++
+			if prevLapiSig[l.Alias] != lapiSig(l.Notes, b2i(l.Enabled), l.Vendor, l.Series, l.ModelName, l.Version, l.Suffix, "auto") {
+				st.LAPI.Updated++
+			}
 		case errors.Is(err, sql.ErrNoRows):
 			res, err := tx.Exec(`INSERT INTO lapi (alias, notes, enabled, vendor, series, model_name, version, suffix, source, created_at)
 				VALUES (?,?,?,?,?,?,?,?,?,?)`,
@@ -635,11 +722,25 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 
 	// ---- 5. lapi_rapi_order：全量 swap（本表无 metrics 关联，重插安全）----
 	// v3：只 swap auto 接口的链；手工接口（custom）的链本地保留，不参与中心同步。
-	if delRes, err := tx.Exec(`DELETE FROM lapi_rapi_order
+	//
+	// swap 天生是“删 N 插 N”：按 SQL 行数记 delta，每轮同步都会报“路由链变了
+	// 35 条”。先读回现有链做差量，只记真正的增/删/换位。
+	prevChain := make(map[chainPos]int, 64)
+	if prev, perr := loadPrevRows(tx, `
+		SELECT o.lapi_id, o.rapi_id, o.order_index
+		FROM lapi_rapi_order o
+		JOIN lapi l ON l.id = o.lapi_id
+		WHERE COALESCE(l.source, '') <> 'custom'`); perr != nil {
+		return fmt.Errorf("scan lapi_rapi_order for delta: %w", perr)
+	} else {
+		for _, row := range prev {
+			prevChain[chainPos{lapiID: anyInt(row[0]), rapiID: anyInt(row[1])}] = int(anyInt(row[2]))
+		}
+	}
+	seenChain := make(map[chainPos]bool, len(b.LAPIRapiOrder))
+	if _, err := tx.Exec(`DELETE FROM lapi_rapi_order
 		WHERE lapi_id IN (SELECT id FROM lapi WHERE COALESCE(source, '') <> 'custom')`); err != nil {
 		return fmt.Errorf("clear lapi_rapi_order: %w", err)
-	} else if n, aerr := delRes.RowsAffected(); aerr == nil {
-		st.Order.Deleted = int(n)
 	}
 	for _, o := range b.LAPIRapiOrder {
 		lid, ok := lapiID[o.LAPIAlias]
@@ -668,7 +769,20 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 			lid, rpid, strings.TrimSpace(o.RAPIMUID), o.OrderIndex); err != nil {
 			return fmt.Errorf("insert lapi_rapi_order (%s,%s,%d): %w", o.LAPIAlias, o.RAPIMUID, o.OrderIndex, err)
 		}
-		st.Order.Inserted++
+		key := chainPos{lapiID: lid, rapiID: rpid}
+		seenChain[key] = true
+		if prevIdx, ok := prevChain[key]; ok {
+			if prevIdx != o.OrderIndex {
+				st.Order.Updated++
+			}
+		} else {
+			st.Order.Inserted++
+		}
+	}
+	for k := range prevChain {
+		if !seenChain[k] {
+			st.Order.Deleted++
+		}
 	}
 
 	// ---- 6. 健康态归零（防 FSM 出错；metrics/logs 保留，设计 §5.3 定稿）----
