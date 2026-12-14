@@ -4023,7 +4023,7 @@
                                             <span style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-primary);" :title="m.name">{{ m.name }}</span>
                                             <span style="font-size:0.62rem;color:var(--color-warning);background:rgba(245,158,11,0.15);border-radius:3px;padding:0 4px;">手工</span>
                                             <button v-if="m.source === 'session'" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:0.72rem;padding:0 2px;" @click="removeManualSession(m.name)" title="移除">✕</button>
-                                            <button v-else style="background:none;border:none;color:var(--color-danger);cursor:pointer;font-size:0.72rem;padding:0 2px;opacity:0.7;" @click="deleteManualExisting(m.id)" title="删除此手工模型（生效状态需先禁用）">✕</button>
+                                            <button v-else style="background:none;border:none;color:var(--color-danger);cursor:pointer;font-size:0.72rem;padding:0 2px;opacity:0.7;" @click="deleteManualExisting(m)" title="删除此手工模型（生效状态会先弹窗确认，也可先测试可用性）">✕</button>
                                         </div>
                                     </div>
                                 </div>
@@ -4103,6 +4103,28 @@
                         <button class="btn btn-primary" :disabled="importToAdd.length === 0 && importToRemove.length === 0" @click="importSelectedModels">
                             {{ importWizard.goPlayground ? '导入并去 Playground 测试 ›' : '同步模型配置' }}
                         </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 5. DELETE CONFIRM MODAL (active manual model → confirm / test / cancel) -->
+            <div v-if="deleteConfirm.show" class="modal-overlay" v-close-on-backdrop="closeDeleteConfirm">
+                <div class="modal-container" style="max-width: 480px;">
+                    <div class="modal-header">
+                        <h3>确认删除模型「{{ deleteConfirm.item?.name || '' }}」？</h3>
+                        <button class="btn btn-secondary btn-sm" @click="closeDeleteConfirm">✕</button>
+                    </div>
+                    <div class="modal-body">
+                        <p style="font-size:0.88rem;color:var(--text-secondary);margin-bottom:12px;">
+                            该模型当前处于生效状态，删除后无法恢复{{ sbNote() }}
+                            <span v-if="deleteConfirm.item?.cascadeMsg" style="color:var(--color-danger);">{{ deleteConfirm.item.cascadeMsg }}</span>
+                        </p>
+                        <p style="font-size:0.82rem;color:var(--text-muted);">也可以先测试其可用性，再决定删除。</p>
+                    </div>
+                    <div class="modal-footer" style="justify-content:center;gap:12px;">
+                        <button class="btn btn-secondary" @click="closeDeleteConfirm">取消</button>
+                        <button class="btn btn-secondary" @click="testConfirmModel">测试可用性</button>
+                        <button class="btn btn-danger" @click="confirmDelete">确认删除</button>
                     </div>
                 </div>
             </div>
@@ -5255,6 +5277,56 @@
                 // 每个分类体独立滚动，避免大类目把其他类目挤到视线外。
                 const wizardCollapsed = reactive({ manual: false, validSelected: false, invalidSelected: false, validUnselected: false });
                 const toggleSection = (key) => { wizardCollapsed[key] = !wizardCollapsed[key]; };
+
+                // 删除生效状态的手工模型/模型：不直接放行，先弹确认窗——用户可选择「确认删除」或「测试可用性」。
+                // 后端 ?confirm=true 才跳过生效态拦截（service.go DELETE 的 403 守卫）。
+                const deleteConfirm = reactive({ show: false, item: null });
+                const openDeleteConfirm = (item) => { deleteConfirm.item = item; deleteConfirm.show = true; };
+                const closeDeleteConfirm = () => { deleteConfirm.show = false; deleteConfirm.item = null; };
+                // 测试该模型的可用性：直测上游 /api/rapis/test（rapi_id + 平台 Token），成功后仅提示，不删除。
+                const testConfirmModel = async () => {
+                    const item = deleteConfirm.item;
+                    closeDeleteConfirm();
+                    if (!item) return;
+                    try {
+                        const r = await fetch('/api/rapis/test', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ rapi_id: item.id })
+                        });
+                        const d = await r.json().catch(() => ({}));
+                        if (r.ok) {
+                            showToast('测试通过', `状态码 ${d.status}，延迟 ${d.latency_ms} ms`, 'success');
+                        } else {
+                            showToast('测试失败', d.error || '上游无响应', 'error');
+                        }
+                    } catch (e) {
+                        showToast('测试失败', '网络请求失败', 'error');
+                    }
+                };
+                // 用户确认删除：带 ?confirm=true 立即删除（生效态守卫被跳过），手工模型同步清理本地快照。
+                const confirmDelete = async () => {
+                    const item = deleteConfirm.item;
+                    closeDeleteConfirm();
+                    if (!item) return;
+                    try {
+                        const r = await fetch(`/api/rapis?id=${item.id}&force=true&confirm=true`, { method: 'DELETE' });
+                        if (r.ok) {
+                            if (item.kind === 'manual') {
+                                for (const [key, info] of Object.entries(importWizard.existing)) {
+                                    if (info.id === item.id) { delete importWizard.existing[key]; break; }
+                                }
+                            }
+                            showToast('成功', '模型已删除', 'success');
+                            refreshData();
+                        } else {
+                            const data = await r.json().catch(() => ({}));
+                            showToast('错误', data.error || '删除失败', 'error');
+                        }
+                    } catch (e) {
+                        showToast('错误', '网络请求失败', 'error');
+                    }
+                };
 
                 // PLAYGROUND (independent module tab) — see pgSend/pgSwitchMode below.
                 const playground = reactive({
@@ -6790,23 +6862,10 @@
                     importWizard.manualAdded = importWizard.manualAdded.filter(m => m !== name);
                 };
 
-                const deleteManualExisting = async (id) => {
-                    if (!confirm('确认删除此手工模型？生效状态的模型需先禁用。' + sbNote())) return;
-                    try {
-                        const r = await fetch('/api/rapis?id=' + id + '&force=true', { method: 'DELETE' });
-                        if (r.ok) {
-                            for (const [key, info] of Object.entries(importWizard.existing)) {
-                                if (info.id === id) { delete importWizard.existing[key]; break; }
-                            }
-                            showToast('成功', '已删除手工模型', 'success');
-                            refreshData();
-                        } else {
-                            const data = await r.json().catch(() => ({}));
-                            showToast('错误', data.error || '删除失败', 'error');
-                        }
-                    } catch (e) {
-                        showToast('错误', '网络请求失败', 'error');
-                    }
+                const deleteManualExisting = (item) => {
+                    // 生效状态不再直接拦截：弹确认窗，用户选「确认删除」才真删，
+                    // 也可以先「测试可用性」再决定。
+                    openDeleteConfirm({ id: item.id, name: item.name, kind: 'manual' });
                 };
 
                 const closeImportWizard = () => { importWizard.show = false; importWizard.goPlayground = false; };
@@ -7175,21 +7234,11 @@
                     // Check if this RAPI is referenced by any LAPI
                     const refLapis = lapis.value.filter(l => l._rapis && l._rapis.some(r => r.id === rapi.id));
                     const cascadeMsg = refLapis.length > 0
-                        ? `\n\n⚠️ 该模型被 ${refLapis.length} 个路由引用（${refLapis.map(l => l.alias).join(', ')}），删除后将自动移除关联。`
+                        ? `⚠️ 该模型被 ${refLapis.length} 个路由引用（${refLapis.map(l => l.alias).join(', ')}），删除后将自动移除关联。`
                         : '';
-                    if (!confirm(`确定删除模型「${rapiDisplayName(rapi)}」吗？${cascadeMsg}${sbNote()}`)) return;
-                    try {
-                        const r = await fetch(`/api/rapis?id=${rapi.id}&force=true`, { method: 'DELETE' });
-                        if (r.ok) {
-                            showToast('成功', '模型已成功移除', 'success');
-                            if (rapiModal.item) closeRapiModal();
-                            closeDetail();
-                            refreshData();
-                        } else {
-                            const data = await r.json();
-                            showToast('错误', data.error || '删除模型失败', 'error');
-                        }
-                    } catch (e) {}
+                    // 生效状态的模型不再直接拦截：弹确认窗，用户选「确认删除」才真删（?confirm=true），
+                    // 也可以先「测试可用性」再决定。
+                    openDeleteConfirm({ id: rapi.id, name: rapiDisplayName(rapi), kind: 'rapi', cascadeMsg });
                 };
 
                 // LAPI CONFIG CRUD

@@ -1,0 +1,46 @@
+fix(store): Key 列表替换不再静默放大权限
+
+两处 Store 语义分叉，方向相反，都会让端点白名单在用户看不见的地方变宽。
+
+1) 中心 SetPlatformKeys 丢失全部绑定
+
+中心实现是「DELETE 该平台全部 credential，再逐条 POST 插入」，插入不带 id
+→ 中心重新分配 id；而 endpoint_credential.credential_id 是 ON DELETE
+CASCADE，旧绑定随行一起消失。结果每保存一次 Key 列表，所有端点退回
+「绑定空 = 使用平台全部凭据」。本地实现是保留 id 的 upsert，白名单不受
+影响 —— 只有管理模式下会发生。
+
+改为四步（PostgREST 无跨表事务，单写者下可接受）：
+- snapshotCredentials：删前读出本平台凭据 id→token_hash 与本平台端点绑定
+- 删除 + 重插，回读新 id，建立 旧id→新id 与 token_hash→新id 两条映射
+- restoreBindings 只还原原本非空的绑定：先按旧 id（token 被改写也不丢），
+  再按 token_hash 兜底（跨库一致的自然键）
+- 空绑定端点保持空 —— 中心零行读作「全部凭据」，会自动包含新 Key；
+  写成显式全绑定反而把「全部」固化成当时的快照，之后新增的 Key 进不来
+- 顺带删掉 SetPlatformKeys 里 json.Marshal(map[string]any) 的死代码
+
+2) 本地 AddPlatformKey 会并入已有白名单
+
+原实现把新凭据绑到平台**全部**端点，随后 refreshKeyIDsForPlatformTx 把
+key_ids 重算成并集 —— 每加一把 Key，所有设了白名单的模型都静默多出一把
+可用凭据。
+
+关键约束：本地 key_ids 在写入时就物化成 endpoint_credential 行，因此
+「用户只勾了平台唯一那把 Key」与「留空=全部」在数据上完全同形（1 行绑定 /
+1 把凭据）。所以不能用「绑定数等于凭据数」判断全池 —— 那必然误伤前者。
+判据改为「零绑定」（unboundRAPITx），方向宁窄不宽：多勾一把是用户可见的
+一次操作，静默扩权可能长期无人察觉。SetPlatformKeys 的插入分支同样处理。
+
+与中心的一致性：中心 AddPlatformKey 不写绑定，但零行=全部凭据会让新 Key
+自动覆盖所有未设白名单的端点，与本地结果相同。
+
+已知边界（非本次引入）：白名单成员被全部删光时只剩零行，而 schema 无法
+表达「绑定=空集」，该端点只能退回全池。中心对此加了 [BIND] whitelist
+drained 告警，让权限放宽可见；修复前是所有端点一起退回，现在只有被抽空的
+那一个。
+
+验证：新增 7 条测试（本地 3 + 中心 4）。做了回退验证 —— 把两处改回旧行为
+后 4 条立刻失败（KeyIDs = "1,2", want "1"；rebound 0 bindings, want 1），
+确认测试确实覆盖原缺陷而非恰好通过。go test ./... 全绿。
+
+Co-authored-by: openhands <openhands@all-hands.dev>

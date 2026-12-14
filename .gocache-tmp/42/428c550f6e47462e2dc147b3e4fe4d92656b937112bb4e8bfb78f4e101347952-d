@@ -1,0 +1,6 @@
+./store.go
+./bindings_restore_test.go
+./store_crud_test.go
+./store_savepath_test.go
+./store_test.go
+./store_v2_test.go

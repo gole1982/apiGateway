@@ -37,3 +37,21 @@ nul
 # 本地密钥（APIGATEWAY_KEY 主密钥，绝不提交）
 .env
 .env.local
+node_modules/
+.pnpm-store/
+dist/
+dist-packages/
+build/
+.idea/
+.vscode/
+.DS_Store
+.npmrc
+.agents/
+.claude/
+.opencode/
+.nuwax-harness/
+.tmp/
+.logs/
+pnpm-lock.yaml
+yarn.lock
+package-lock.json

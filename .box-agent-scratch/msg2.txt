@@ -1,0 +1,61 @@
+fix(logger,db): 修复 Key 维度指标恒为 0 与未调用端点统计丢失
+
+两个独立的静默失效：都不报错、不影响请求路径，只是数据悄悄消失。
+
+1) getInt 不认 int64，Key/平台维度埋点恒落 0
+
+网关的埋点签名是
+
+    log.RecordUpstreamSent(requestID, alias, url, headers, body, retry,
+                           keyID int64, platformID int64)
+
+这些值装进 map[string]interface{} 后动态类型仍是 int64，而 getInt 的
+type switch 只认 int / float64，于是 getInt(int64(42)) == 0
+（实测确认）。后果：request_logs.selected_key_id / selected_platform_id
+恒为 0 → /api/dashboard/metrics 的 Key 维度榜单与全部 Key 维度指标为空。
+
+补 int64，并顺带覆盖 int32 / float32，避免下次换个宽度再踩一遍。
+事件数据在进程内以原始 Go 类型传递（不做 JSON 往返），所以按实际传入类型
+全量覆盖整型是正确的；float64 保留给将来可能的 JSON 解码场景。
+
+2) scanRAPIStats 遇 NULL 整段扫描失败
+
+GetRAPIsForLAPIWithStats 用 LEFT JOIN，端点从未被调用过时 rapi_metrics
+侧全为 NULL，而 scanRAPIStats 直接 Scan 进 int/string，报
+"converting NULL to int64 is unsupported"（列 rapi_id）。
+
+修了两层，缺一不可：
+
+  SQL 层：SELECT 的 m.rapi_id → r.id。这是真正的问题源 —— 未命中时
+  m.rapi_id 为 NULL，改成 r.id 才能给未调用端点返回它的真实 id；
+  last_used 与 GetRAPIStats 的 MAX(m.last_used) 一并 COALESCE 成空串，
+  让两条查询的列语义一致。
+
+  扫描层：全部改用 sql.Null*。这样即使日后有人改动查询，退化结果也只是
+  零值，而不会再让整段明细扫不出来。
+
+回退验证证明两层都必要：只保留 Null 扫描、把 SQL 改回 m.rapi_id 时，
+测试报 "never RapiID = 0, want 2" —— 崩溃被降级成了静默的 id=0，表面
+"修好了"，实际所有未调用过的端点都指向 id 0。
+
+3) 顺带：/api/stats/lapis 不再吞掉 enrich 错误
+
+原实现 `if err == nil { stats[i].RAPIs = rapis }` 把失败静默跳过，把整条
+链吞成空数组，面板显示"该接口没有任何节点"，而根因不出现在任何地方 ——
+上面第 2 条 bug 就是这样被埋了很久。改为记录日志并返回 500，同时把
+enrich 逻辑提成 enrichLAPIStats 以便测试。
+
+注：/api/stats/lapis 目前没有前端消费者（详情页走 /api/lapis/{id}/rapis），
+本次修复的是该端点输出的正确性，对现有面板无可见变化。
+
+验证：新增 6 条测试
+- getInt：int64/int/int32/float64/float32/零值/负数/字符串不误判
+- 端到端：RecordUpstreamSent 的 int64 参数真的落进 RequestLog 两个字段
+- scanRAPIStats：含未调用端点时两个成员都返回，未调用者带真实 id 与
+  "Never"、不除零；不同接口的统计互不借用
+- enrichLAPIStats：成功填充、失败向上冒泡且报错带接口名
+
+回退验证（改回旧实现后）：getInt(int64) = 0 / SelectedKeyID = 0 /
+never RapiID = 0 三处立即失败。go test ./... 全绿。
+
+Co-authored-by: openhands <openhands@all-hands.dev>

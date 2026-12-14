@@ -1040,13 +1040,17 @@ func createWebHandler() http.Handler {
 			w.Write([]byte(`{"success":true}`))
 
 		case http.MethodDelete:
-			id := r.URL.Query().Get("id")
-			force := r.URL.Query().Get("force") == "true"
-			// sync=true is used by the discovery wizard when a previously
-			// auto-discovered model is no longer returned by the platform. It
-			// bypasses the enabled/available guard (the model may still be
-			// "effective") and always cascades (removes LAPI refs + metrics).
-			sync := r.URL.Query().Get("sync") == "true"
+		id := r.URL.Query().Get("id")
+		force := r.URL.Query().Get("force") == "true"
+		// sync=true is used by the discovery wizard when a previously
+		// auto-discovered model is no longer returned by the platform. It
+		// bypasses the enabled/available guard (the model may still be
+		// "effective") and always cascades (removes LAPI refs + metrics).
+		sync := r.URL.Query().Get("sync") == "true"
+		// confirm=true is sent by the console after the user explicitly
+		// confirms deletion of an enabled+available manual model: skip the
+		// enabled/available guard and delete immediately.
+		confirm := r.URL.Query().Get("confirm") == "true"
 			// 非法 id 答 400 而不是拿着 id=0 去查库再答 404 —— "不存在"
 			// 会误导调用方以为 id 合法只是没这条记录。
 			rapiID, ok := parseID(id)
@@ -1061,7 +1065,7 @@ func createWebHandler() http.Handler {
 				writeJSONError(w, 404, fmt.Errorf("模型不存在"))
 				return
 			}
-			if !sync && rapiInfo.Enabled && rapiInfo.Available {
+			if !sync && !confirm && rapiInfo.Enabled && rapiInfo.Available {
 				writeJSONError(w, 403, fmt.Errorf("生效状态的模型不能删除，请先禁用"))
 				return
 			}

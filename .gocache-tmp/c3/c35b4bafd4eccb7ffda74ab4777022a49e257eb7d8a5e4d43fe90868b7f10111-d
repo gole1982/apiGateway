@@ -1,0 +1,13 @@
+./catalog_sync.go
+./insights.go
+./log_level.go
+./metrics.go
+./probe_models.go
+./sbconfig.go
+./service.go
+./sync.go
+./sync_dirty.go
+./sync_merge.go
+./update_check.go
+./usage.go
+./version.go

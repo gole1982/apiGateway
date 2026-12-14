@@ -1,0 +1,7 @@
+./convert_request.go
+./convert_response.go
+./convert_stream.go
+./detect.go
+./format.go
+./gemini_native.go
+./url.go
