@@ -945,6 +945,7 @@
         .plat-fmt-icon.fmt-openai { background: #10a37f; }
         .plat-fmt-icon.fmt-anthropic { background: #cc785c; }
         .plat-fmt-icon.fmt-gemini { background: #4285f4; }
+        .plat-fmt-icon.fmt-openai_responses { background: #0e7490; }
         .plat-badge-time {
             background: rgba(245, 158, 11, 0.10);
             color: var(--color-warning);
@@ -1891,6 +1892,7 @@
         .pg-composer-wrap { position: relative; flex-shrink: 0; }
         .pg-composer { flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 14px 12px; background: rgba(0, 0, 0, 0.28); }
         .pg-composer-bar, .pg-composer-main { display: flex; align-items: center; gap: 8px; }
+        .pg-fmt-select { width: auto; min-width: 150px; height: 30px; padding: 0 10px; font-size: var(--fs-sm); }
         .pg-composer-main { align-items: flex-end; }
         .pg-composer-main textarea {
             border-radius: 12px; background: rgba(255, 255, 255, 0.03);
@@ -2424,7 +2426,7 @@
                             <div><div class="u-muted-sm u-mb3">备注</div>
                                 <div class="u-primary">{{ platformDetail.notes || '—' }}</div></div>
                             <div><div class="u-muted-sm u-mb3">支持协议</div>
-                                <div class="u-primary">{{ (platformDetail._platformFormats && platformDetail._platformFormats.length) ? platformDetail._platformFormats.join('、') : '—' }}</div></div>
+                                <div class="u-primary">{{ (platformDetail._platformFormats && platformDetail._platformFormats.length) ? platformDetail._platformFormats.map(fmtLabel).join('、') : '—' }}</div></div>
                             <div><div class="u-muted-sm u-mb3">登录账号</div>
                                 <div class="u-primary">{{ platformDetail.login_account || '—' }}</div></div>
                             <div><div class="u-muted-sm u-mb3">Token 最近获取</div>
@@ -2485,7 +2487,7 @@
                         <thead>
                             <tr>
                                 <th>平台</th>
-                                <th title="平台级协议支持：O=OpenAI / A=Anthropic / G=Gemini">协议</th>
+                                <th title="平台级协议支持：O=OpenAI Chat / R=OpenAI Responses / A=Anthropic / G=Gemini">协议</th>
                                 <th title="该平台下的 API Key 数量及异常：🔴永久失效 🟡冷却中；点击查看密钥列表">密钥</th>
                                 <th title="从该平台发现并导入的上游模型数；点击查看模型列表">模型</th>
                                 <th>状态</th>
@@ -2506,11 +2508,11 @@
                                 <td>
                                     <span v-if="plat._platformFormats && plat._platformFormats.length"
                                           class="plat-fmt-icons"
-                                          :title="'平台支持的协议：' + plat._platformFormats.join('、')">
+                                          :title="'平台支持的协议：' + plat._platformFormats.map(fmtLabel).join('、')">
                                         <span v-for="f in plat._platformFormats" :key="f"
                                               class="plat-fmt-icon"
                                               :class="'fmt-' + f"
-                                              :title="f">{{ f.charAt(0) }}</span>
+                                              :title="fmtLabel(f)">{{ fmtGlyph(f) }}</span>
                                     </span>
                                     <span v-else class="u-muted-lg">—</span>
                                 </td>
@@ -3606,6 +3608,12 @@
                         <div class="pg-composer">
                             <div class="pg-composer-bar">
                                 <button class="pg-target-btn" @click="pgTogglePicker" title="按当前选择展开；也可直接搜索模型 / 接口">🎯 {{ pgTargetSummary }} ▾</button>
+                                <select class="form-control pg-fmt-select" v-model="playground.format" title="访问协议：决定请求体按哪种协议发送">
+                                    <option value="openai">OpenAI Chat</option>
+                                    <option value="openai_responses">OpenAI Responses</option>
+                                    <option value="anthropic">Anthropic</option>
+                                    <option value="gemini">Gemini</option>
+                                </select>
                                 <span class="toolbar__hint toolbar__end">{{ playground.targetKind === 'rapi' ? '直测上游 · 平台 + Key + 模型配对' : '本地网关 · 接口路由链' }}</span>
                             </div>
                             <div class="pg-composer-main">
@@ -3655,6 +3663,12 @@
                                     <option v-for="l in lapis" :key="'rl-'+l.id" :value="l.alias">{{ l.alias }}</option>
                                 </select>
                             </template>
+                            <select class="form-control" v-model="playground.format" title="访问协议">
+                                <option value="openai">OpenAI Chat</option>
+                                <option value="openai_responses">OpenAI Responses</option>
+                                <option value="anthropic">Anthropic</option>
+                                <option value="gemini">Gemini</option>
+                            </select>
                             <span class="toolbar__hint toolbar__end">{{ pgTargetSummary }}</span>
                         </div>
                         <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -3717,6 +3731,20 @@
                                    maxlength="512" autocomplete="off" spellcheck="false">
                             <small style="color:var(--text-muted);font-size:0.77rem;margin-top:3px;display:block;">
                                 系统会自动按主流后缀补全测试 OpenAI 与 Anthropic 协议端点
+                            </small>
+                        </div>
+
+                        <!-- ═══ 访问协议（可多选）═══ -->
+                        <div class="form-group" style="margin-top:14px;">
+                            <label style="margin:0 0 6px 0;display:block;">访问协议（可多选）</label>
+                            <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;">
+                                <label class="checkbox-container" v-for="f in fmtOptions" :key="'pf-'+f.value" style="margin:0;">
+                                    <input type="checkbox" :value="f.value" v-model="platformModal.formats">
+                                    <span>{{ f.label }}</span>
+                                </label>
+                            </div>
+                            <small style="color:var(--text-muted);font-size:0.77rem;margin-top:5px;display:block;">
+                                网关只会用勾选的协议访问该平台；不勾选则按探测结果或默认 OpenAI 处理
                             </small>
                         </div>
 
@@ -4968,8 +4996,24 @@
                     show: false,
                     item: null,
                     form: { name: '', base_url: '', notes: '', login_account: '' },
+                    formats: [],      // selected access protocols (openai / anthropic / gemini / openai_responses)
                     headers: [],      // platform-level custom headers staging list
                 });
+                // Protocol choices offered in the platform form. Keys match the
+                // backend apiformat values; fmt-* CSS classes color the badges.
+                const fmtOptions = [
+                    { value: 'openai', label: 'OpenAI Chat' },
+                    { value: 'openai_responses', label: 'OpenAI Responses' },
+                    { value: 'anthropic', label: 'Anthropic' },
+                    { value: 'gemini', label: 'Gemini' },
+                ];
+                const fmtLabel = (f) => {
+                    const hit = fmtOptions.find(o => o.value === f);
+                    return hit ? hit.label : f;
+                };
+                // One-glyph badge: O / R / A / G so the four protocols stay distinct
+                // in the narrow 协议 column (chat and responses are both "OpenAI").
+                const fmtGlyph = (f) => ({ openai: 'O', openai_responses: 'R', anthropic: 'A', gemini: 'G' }[f] || String(f || '').charAt(0).toUpperCase());
                 const addToLapiModal = reactive({ show: false, rapi: null, selectedLapiId: null });
                 const rapiModal = reactive({ show: false, item: null, form: { platform_id: '', alias: '', model: '', vendor: '', series: '', version: '', suffix: '', notes: '' }, headers: [], keyIDs: [] });
                 // Key whitelist for the RAPI modal: the platform's keys rendered as
@@ -5336,6 +5380,7 @@
                     rapiId: '',
                     lapiAlias: '',
                     mode: 'chat',                   // 'chat' 对话模式 | 'raw' 报文模式
+                    format: 'openai',               // 访问协议：openai / openai_responses / anthropic / gemini
                     messages: [],
                     params: { temperature: '0.7', maxTokens: '' },
                     rawBody: '',
@@ -6651,8 +6696,17 @@
                             platformModal.headers = item.custom_headers && item.custom_headers !== ''
                                 ? JSON.parse(item.custom_headers) : [];
                         } catch (_) { platformModal.headers = []; }
+                        // Pre-check the protocols the platform currently declares;
+                        // an undeclared platform defaults to OpenAI Chat so the
+                        // form is never left with an empty (invalid) selection.
+                        try {
+                            const parsed = (item.supported_formats && item.supported_formats !== '[]' && item.supported_formats !== '')
+                                ? JSON.parse(item.supported_formats) : [];
+                            platformModal.formats = parsed.length ? parsed : ['openai'];
+                        } catch (_) { platformModal.formats = ['openai']; }
                     } else {
                         platformModal.form = { name: '', base_url: '', notes: '', login_account: '', enabled: true, available: true };
+                        platformModal.formats = ['openai'];
                         platformModal.headers = [];
                     }
                     platformModal.show = true;
@@ -6732,6 +6786,12 @@
                     form.login_account = (form.login_account || '').trim();
                     // Serialize platform-level custom headers from the staging list
                     form.custom_headers = JSON.stringify(platformModal.headers || []);
+                    // Selected access protocols (at least one is required).
+                    if (!platformModal.formats || !platformModal.formats.length) {
+                        showToast('验证失败', '至少选择一种访问协议', 'error');
+                        return;
+                    }
+                    form.supported_formats = JSON.stringify(platformModal.formats);
 
                     try {
                         const r = await fetch('/api/platforms', {
@@ -7936,6 +7996,8 @@
                 };
 
                 // 把上游 OpenAI 兼容帧喂进增量缓冲。chunk 可能是半行，按行缓存。
+                // 同时识别 OpenAI Responses 的语义事件（response.output_text.delta
+                // 等），这样训练场选「OpenAI Responses」时也能实时渲染正文。
                 const pgFeedUpstream = (chunk) => {
                     pgRawBuf += chunk;
                     let nl;
@@ -7947,6 +8009,31 @@
                         if (!payload || payload === '[DONE]') continue;
                         const obj = tryParseJSON(payload);
                         if (!obj || typeof obj !== 'object') continue;
+                        // ---- OpenAI Responses 语义事件 ----
+                        if (typeof obj.type === 'string' && obj.type.startsWith('response.')) {
+                            if (obj.type === 'response.output_text.delta' && typeof obj.delta === 'string') {
+                                pgPending.content += obj.delta;
+                            } else if (obj.type === 'response.reasoning_summary_text.delta' && typeof obj.delta === 'string') {
+                                pgPending.reasoning += obj.delta;
+                                playground.live.reasoningOpen = true;
+                            } else if (obj.type === 'response.completed' && obj.response) {
+                                const st = obj.response.status;
+                                if (st === 'incomplete') playground.live.finishReason = 'length';
+                                const u = obj.response.usage;
+                                if (u) playground.live.usage = {
+                                    prompt_tokens: u.input_tokens,
+                                    completion_tokens: u.output_tokens,
+                                    total_tokens: u.total_tokens,
+                                };
+                            } else if (obj.type === 'response.failed' || obj.type === 'error') {
+                                const m = (obj.error && obj.error.message)
+                                    || (obj.response && obj.response.error && obj.response.error.message)
+                                    || '上游返回错误';
+                                playground.live.error = m;
+                            }
+                            continue;
+                        }
+                        // ---- OpenAI Chat Completions 帧 ----
                         const c = (Array.isArray(obj.choices) && obj.choices[0]) || {};
                         const d = c.delta || {};
                         const msg = c.message || {};
@@ -7981,6 +8068,37 @@
                             if (playground.live.content || playground.live.reasoning) return;
                         }
                         playground.live.error = '上游返回的不是 JSON，完整返回见「报文」标签。';
+                        return;
+                    }
+                    // ---- OpenAI Responses 非流式对象 ----
+                    if (obj.object === 'response' && Array.isArray(obj.output)) {
+                        let content = '', think = '';
+                        for (const item of obj.output) {
+                            if (!item || typeof item !== 'object') continue;
+                            if (item.type === 'message' && Array.isArray(item.content)) {
+                                for (const p of item.content) {
+                                    if (p && typeof p.text === 'string') content += p.text;
+                                }
+                            } else if (item.type === 'reasoning' && Array.isArray(item.summary)) {
+                                for (const s of item.summary) {
+                                    if (s && typeof s.text === 'string') think += s.text;
+                                }
+                            }
+                        }
+                        playground.live.content = content;
+                        playground.live.reasoning = think;
+                        playground.live.reasoningOpen = !!think && !content;
+                        if (obj.status === 'incomplete') playground.live.finishReason = 'length';
+                        if (obj.usage) playground.live.usage = {
+                            prompt_tokens: obj.usage.input_tokens,
+                            completion_tokens: obj.usage.output_tokens,
+                            total_tokens: obj.usage.total_tokens,
+                        };
+                        if (!content && !think) {
+                            playground.live.error = obj.error
+                                ? `上游错误：${typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error)}`
+                                : '响应里没有 output[].content[].text，完整返回见「报文」标签。';
+                        }
                         return;
                     }
                     const c = (Array.isArray(obj.choices) && obj.choices[0]) || {};
@@ -8092,6 +8210,7 @@
                             rapi_id: Number(playground.rapiId),
                             key_id: Number(playground.keyId) || 0,
                             body: JSON.stringify(payload),
+                            format: playground.format,
                             clear_on_success: !!playground.clearOnSuccess
                         })
                     });
@@ -8124,7 +8243,8 @@
                         body: JSON.stringify({
                             alias: playground.lapiAlias,
                             body: JSON.stringify(payload),
-                            stream: !!playground.sentStream
+                            stream: !!playground.sentStream,
+                            format: playground.format
                         })
                     });
                     const ctype = r.headers.get('content-type') || '';
@@ -8668,6 +8788,7 @@
                     copyToken,
                     copyKeyToken,
                     platformModal, openPlatformModal, closePlatformModal, savePlatform, deletePlatform, togglePlatform, restorePlatform, fetchPlatformModels,
+                    fmtOptions, fmtLabel, fmtGlyph,
                     rapiModal, openRapiModal, closeRapiModal, saveRapi, deleteRapi, toggleRapi, restoreRapi,
                     testRapiInPlayground,
                     selectedPlatformKeys, rapiKeySelectionLabel,

@@ -85,6 +85,19 @@ func validatePlatformInput(p *models.Platform) error {
 		return errors.New("登录账号不能超过200个字符")
 	}
 
+	// --- Supported formats (optional; empty = leave to detection/default) ---
+	// The panel lets the operator pin the protocols a platform serves, so the
+	// gateway never routes a request to a protocol the operator knows is not
+	// available. Empty stays empty here (CreatePlatform/UpdatePlatform fill the
+	// ["openai"] default); a non-empty value must be a valid, deduped list.
+	if strings.TrimSpace(p.SupportedFormats) != "" {
+		norm, err := apiformat.NormalizeFormatsJSON(p.SupportedFormats)
+		if err != nil {
+			return err
+		}
+		p.SupportedFormats = norm
+	}
+
 	return nil
 }
 
@@ -251,6 +264,7 @@ func (s *Service) Run() error {
 	proxyAddr := fmt.Sprintf("0.0.0.0:%d", cfg.ProxyPort)
 	proxyMux := http.NewServeMux()
 	proxyMux.HandleFunc("/v1/chat/completions", proxyGateway.HandleChatCompletions)
+	proxyMux.HandleFunc("/v1/responses", proxyGateway.HandleChatCompletions)
 	proxyMux.HandleFunc("/v1/messages", proxyGateway.HandleChatCompletions)
 	proxyMux.HandleFunc("/v1beta/", proxyGateway.HandleChatCompletions)
 	proxyMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -1103,13 +1117,14 @@ func createWebHandler() http.Handler {
 			RAPIID         int64  `json:"rapi_id"`
 			KeyID          int64  `json:"key_id"`
 			Body           string `json:"body"`
+			Format         string `json:"format"`
 			ClearOnSuccess bool   `json:"clear_on_success"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, `{"error":"invalid json"}`, 400)
 			return
 		}
-		target, status, err := resolveRAPITestTarget(req.RAPIID, req.KeyID)
+		target, status, err := resolveRAPITestTarget(req.RAPIID, req.KeyID, req.Format)
 		if err != nil {
 			writeJSONError(w, status, err)
 			return
@@ -1119,7 +1134,13 @@ func createWebHandler() http.Handler {
 		// Default minimal test body when none is provided.
 		body := req.Body
 		if strings.TrimSpace(body) == "" {
-			body = fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_tokens":16}`, rapi.Model)
+			body = defaultTestBody(rapi.Model, target.format, false)
+		}
+		if converted, convErr := convertTestBody(body, target.format); convErr != nil {
+			writeJSONError(w, 400, convErr)
+			return
+		} else {
+			body = converted
 		}
 
 		client := &http.Client{Timeout: 60 * time.Second}
@@ -1187,13 +1208,14 @@ func createWebHandler() http.Handler {
 			RAPIID         int64  `json:"rapi_id"`
 			KeyID          int64  `json:"key_id"`
 			Body           string `json:"body"`
+			Format         string `json:"format"`
 			ClearOnSuccess bool   `json:"clear_on_success"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSONError(w, 400, fmt.Errorf("invalid json"))
 			return
 		}
-		target, status, err := resolveRAPITestTarget(req.RAPIID, req.KeyID)
+		target, status, err := resolveRAPITestTarget(req.RAPIID, req.KeyID, req.Format)
 		if err != nil {
 			writeJSONError(w, status, err)
 			return
@@ -1206,7 +1228,13 @@ func createWebHandler() http.Handler {
 
 		body := req.Body
 		if strings.TrimSpace(body) == "" {
-			body = fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"stream":true}`, target.rapi.Model)
+			body = defaultTestBody(target.rapi.Model, target.format, true)
+		}
+		if converted, convErr := convertTestBody(body, target.format); convErr != nil {
+			writeJSONError(w, 400, convErr)
+			return
+		} else {
+			body = converted
 		}
 		// A streaming relay must not inherit the buffered call's 60s ceiling: long
 		// generations legitimately exceed it. r.Context() still tears the upstream
@@ -1304,6 +1332,10 @@ func createWebHandler() http.Handler {
 			Alias  string `json:"alias"`
 			Body   string `json:"body"`
 			Stream bool   `json:"stream"`
+			// Format selects which gateway ingress path to exercise: "" or
+			// "openai" → /v1/chat/completions, "openai_responses" → /v1/responses,
+			// "anthropic" → /v1/messages, "gemini" → /v1beta/models/{model}:generateContent.
+			Format string `json:"format"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSONError(w, 400, fmt.Errorf("invalid json"))
@@ -1322,8 +1354,25 @@ func createWebHandler() http.Handler {
 		if port <= 0 {
 			port = 9999
 		}
-		target := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port)
-		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, strings.NewReader(req.Body))
+		ingressPath, pathErr := playgroundIngressPath(req.Format, req.Alias, req.Body, req.Stream)
+		if pathErr != nil {
+			writeJSONError(w, 400, pathErr)
+			return
+		}
+		// The panel builds a canonical chat/completions body; when the operator
+		// picked another protocol, rewrite it into that protocol so the gateway
+		// ingress sees the shape it expects.
+		relayBody := req.Body
+		if f := strings.TrimSpace(req.Format); f != "" && f != string(apiformat.FormatOpenAI) {
+			converted, convErr := convertTestBody(req.Body, f)
+			if convErr != nil {
+				writeJSONError(w, 400, convErr)
+				return
+			}
+			relayBody = converted
+		}
+		target := fmt.Sprintf("http://127.0.0.1:%d%s", port, ingressPath)
+		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, strings.NewReader(relayBody))
 		if err != nil {
 			writeJSONError(w, 500, err)
 			return
@@ -1757,6 +1806,68 @@ func createWebHandler() http.Handler {
 		w.Write(resp)
 	})
 
+	// Platform formats: POST /api/platforms/formats {id, formats:["openai",...]}
+	//
+	// Lets the operator pin which protocols a platform serves, instead of relying
+	// solely on detection. The gateway routes to a format only when it is in this
+	// list, so pinning is also how you stop it from trying (say) chat/completions
+	// against a Responses-only endpoint. Endpoints recorded by a previous
+	// detection are kept for formats that remain in the list and dropped for
+	// formats that were removed.
+	mux.HandleFunc("/api/platforms/formats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, 405)
+			return
+		}
+		var req struct {
+			ID      int64    `json:"id"`
+			Formats []string `json:"formats"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, `{"error":"invalid json"}`, 400)
+			return
+		}
+		platform, err := store.A().GetPlatformByID(req.ID)
+		if err != nil || platform == nil {
+			writeJSONError(w, 404, fmt.Errorf("平台不存在"))
+			return
+		}
+		raw, _ := json.Marshal(req.Formats)
+		formatsJSON, err := apiformat.NormalizeFormatsJSON(string(raw))
+		if err != nil {
+			writeJSONError(w, 400, err)
+			return
+		}
+		// Prune recorded endpoints for formats the operator just removed.
+		endpointsJSON := ""
+		if platform.FormatEndpoints != "" && platform.FormatEndpoints != "{}" {
+			var endpoints map[string]string
+			if json.Unmarshal([]byte(platform.FormatEndpoints), &endpoints) == nil {
+				kept := make(map[string]string, len(endpoints))
+				for _, f := range apiformat.ParseFormats(formatsJSON) {
+					if u, ok := endpoints[string(f)]; ok && u != "" {
+						kept[string(f)] = u
+					}
+				}
+				if len(kept) > 0 {
+					b, _ := json.Marshal(kept)
+					endpointsJSON = string(b)
+				}
+			}
+		}
+		if err := store.A().UpdatePlatformFormats(req.ID, formatsJSON, true, endpointsJSON); err != nil {
+			writeJSONError(w, 500, err)
+			return
+		}
+		logger.DefaultConsole().Info("service", "[API] platform formats pinned",
+			"platform_id", req.ID, "formats", formatsJSON)
+		json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"formats": apiformat.ParseFormats(formatsJSON),
+		})
+	})
+
 	// Platform endpoints
 	mux.HandleFunc("/api/platforms", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1815,6 +1926,22 @@ func createWebHandler() http.Handler {
 					return
 				}
 				p.Token = prev.Token
+			}
+			// 面板编辑表单不带 supported_formats/format_endpoints 时保留库中原值：
+			// UpdatePlatform 会把空值写成 ["openai"]，那会把已探测出的协议和精确
+			// 端点一并抹掉，网关随即退回 chat/completions 拼接 URL。
+			if strings.TrimSpace(p.SupportedFormats) == "" || p.FormatEndpoints == "" {
+				prev, err := store.A().GetPlatformByID(p.ID)
+				if err != nil {
+					writeJSONError(w, 404, fmt.Errorf("平台不存在"))
+					return
+				}
+				if strings.TrimSpace(p.SupportedFormats) == "" {
+					p.SupportedFormats = prev.SupportedFormats
+				}
+				if p.FormatEndpoints == "" {
+					p.FormatEndpoints = prev.FormatEndpoints
+				}
 			}
 			if err := store.A().UpdatePlatform(&p); err != nil {
 				writeJSONError(w, 500, err)
@@ -3483,12 +3610,16 @@ type rapiTestTarget struct {
 	platform    *models.Platform
 	token       string
 	upstreamURL string
+	// format is the wire protocol the test request is sent in. Empty means the
+	// legacy default (openai, or gemini for Google-native base URLs).
+	format string
 }
 
-// resolveRAPITestTarget turns a RAPI id + key id into a concrete upstream target.
-// The returned status is the HTTP status to report when err != nil (0 on success).
-// keyID=0 falls back to the platform-level token.
-func resolveRAPITestTarget(rapiID, keyID int64) (*rapiTestTarget, int, error) {
+// resolveRAPITestTarget turns a RAPI id + key id (+ optional protocol) into a
+// concrete upstream target. The returned status is the HTTP status to report
+// when err != nil (0 on success). keyID=0 falls back to the platform-level token.
+// format="" keeps the legacy behaviour: openai, or gemini for Google-native.
+func resolveRAPITestTarget(rapiID, keyID int64, format string) (*rapiTestTarget, int, error) {
 	rapi, err := store.A().GetRAPIByID(rapiID)
 	if err != nil || rapi == nil {
 		return nil, 404, fmt.Errorf("模型不存在")
@@ -3521,23 +3652,155 @@ func resolveRAPITestTarget(rapiID, keyID int64) (*rapiTestTarget, int, error) {
 		return nil, 400, fmt.Errorf("所选 Key 的 token 为空")
 	}
 
-	// Build the upstream URL from the platform base + the RAPI's model.
-	var upstreamURL string
-	if apiformat.IsGoogleNativeBaseURL(platform.BaseURL) {
-		upstreamURL = apiformat.BuildURLs(platform.BaseURL, rapi.Model, apiformat.FormatGemini)[0]
+	// Resolve the wire protocol: explicit request wins, else the platform's
+	// declared protocols (preferring openai, then the rest), else the legacy
+	// Google-native default.
+	f := strings.TrimSpace(format)
+	if f != "" {
+		if !apiformat.ValidFormat(f) {
+			return nil, 400, fmt.Errorf("不支持的协议: %s", f)
+		}
 	} else {
-		upstreamURL = apiformat.BuildURLs(platform.BaseURL, rapi.Model, apiformat.FormatOpenAI)[0]
+		f = defaultTestFormat(platform, rapi)
 	}
-	return &rapiTestTarget{rapi: rapi, platform: platform, token: token, upstreamURL: upstreamURL}, 0, nil
+
+	// Prefer the exact endpoint detection recorded for this protocol; fall back
+	// to the canonical URL built from the platform base + model.
+	upstreamURL := ""
+	if platform.FormatEndpoints != "" && platform.FormatEndpoints != "{}" {
+		var endpoints map[string]string
+		if json.Unmarshal([]byte(platform.FormatEndpoints), &endpoints) == nil {
+			if u, ok := endpoints[f]; ok && u != "" {
+				upstreamURL = u
+			}
+		}
+	}
+	if upstreamURL == "" {
+		upstreamURL = apiformat.BuildURLs(platform.BaseURL, rapi.Model, apiformat.APIFormat(f))[0]
+	}
+	return &rapiTestTarget{rapi: rapi, platform: platform, token: token, upstreamURL: upstreamURL, format: f}, 0, nil
+}
+
+// defaultTestFormat picks the protocol a direct test should use when the caller
+// did not name one: the platform's first supported protocol (openai preferred),
+// or the legacy Google-native/OpenAI default when the platform declares none.
+func defaultTestFormat(platform *models.Platform, rapi *models.RAPIWithPlatform) string {
+	formats := apiformat.ParseFormats(platform.SupportedFormats)
+	if len(formats) > 0 {
+		for _, want := range []apiformat.APIFormat{apiformat.FormatOpenAI, apiformat.FormatAnthropic, apiformat.FormatGemini, apiformat.FormatOpenAIResponses} {
+			if apiformat.SupportsFormat(formats, want) {
+				return string(want)
+			}
+		}
+		return string(formats[0])
+	}
+	if apiformat.IsGoogleNativeBaseURL(platform.BaseURL) {
+		return string(apiformat.FormatGemini)
+	}
+	return string(apiformat.FormatOpenAI)
+}
+
+// defaultTestBody builds the minimal probe body for the given protocol.
+func defaultTestBody(model, format string, stream bool) string {
+	switch apiformat.APIFormat(format) {
+	case apiformat.FormatOpenAIResponses:
+		if stream {
+			return fmt.Sprintf(`{"model":%q,"input":"ping","stream":true}`, model)
+		}
+		return fmt.Sprintf(`{"model":%q,"input":"ping","max_output_tokens":512}`, model)
+	case apiformat.FormatAnthropic:
+		if stream {
+			return fmt.Sprintf(`{"model":%q,"max_tokens":512,"messages":[{"role":"user","content":"ping"}],"stream":true}`, model)
+		}
+		return fmt.Sprintf(`{"model":%q,"max_tokens":512,"messages":[{"role":"user","content":"ping"}]}`, model)
+	case apiformat.FormatGemini:
+		return fmt.Sprintf(`{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}`)
+	default:
+		if stream {
+			return fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"stream":true}`, model)
+		}
+		return fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_tokens":512}`, model)
+	}
+}
+
+// convertTestBody rewrites a test body from the canonical chat/completions shape
+// into the selected protocol. A body that already matches the target protocol
+// passes through untouched (we only detect the obvious canonical shape).
+func convertTestBody(body, format string) (string, error) {
+	if format == "" || format == string(apiformat.FormatOpenAI) {
+		return body, nil
+	}
+	// Only convert when the body looks like a chat/completions payload (has
+	// "messages"); otherwise assume the operator wrote it for the target format.
+	var probe map[string]interface{}
+	if err := json.Unmarshal([]byte(body), &probe); err != nil {
+		return "", fmt.Errorf("请求体不是合法 JSON: %v", err)
+	}
+	if _, hasMessages := probe["messages"]; !hasMessages {
+		return body, nil
+	}
+	// Carry the model through: Anthropic (and Responses) require it in the body,
+	// and an empty model would erase the one the operator already set.
+	model, _ := probe["model"].(string)
+	converted, err := apiformat.ConvertRequest([]byte(body), apiformat.FormatOpenAI, apiformat.APIFormat(format), model)
+	if err != nil {
+		return "", err
+	}
+	return string(converted), nil
+}
+
+// playgroundIngressPath maps a playground protocol choice to the gateway
+// ingress path that speaks it, and rewrites the body into that protocol when
+// the operator wrote it in the canonical chat/completions shape.
+func playgroundIngressPath(format, alias, body string, stream bool) (string, error) {
+	f := strings.TrimSpace(format)
+	switch apiformat.APIFormat(f) {
+	case "", apiformat.FormatOpenAI:
+		return "/v1/chat/completions", nil
+	case apiformat.FormatOpenAIResponses:
+		return "/v1/responses", nil
+	case apiformat.FormatAnthropic:
+		return "/v1/messages", nil
+	case apiformat.FormatGemini:
+		model := alias
+		var probe map[string]interface{}
+		if json.Unmarshal([]byte(body), &probe) == nil {
+			if m, ok := probe["model"].(string); ok && m != "" {
+				model = m
+			}
+		}
+		if model == "" {
+			return "", fmt.Errorf("Gemini 通道需要模型名")
+		}
+		// Gemini signals streaming via the URL suffix, not a body flag.
+		if stream {
+			return fmt.Sprintf("/v1beta/models/%s:streamGenerateContent", model), nil
+		}
+		return fmt.Sprintf("/v1beta/models/%s:generateContent", model), nil
+	default:
+		return "", fmt.Errorf("不支持的协议: %s", f)
+	}
 }
 
 // applyRAPITestAuth attaches the platform credential plus any per-RAPI custom
 // headers (JSON array of {key,value}) to an upstream test request.
 func applyRAPITestAuth(req *http.Request, target *rapiTestTarget) {
-	if apiformat.IsGoogleNativeBaseURL(target.platform.BaseURL) {
-		req.Header.Set(apiformat.GoogleAPIKeyHeader, target.token)
-	} else {
-		req.Header.Set("Authorization", "Bearer "+target.token)
+	switch apiformat.APIFormat(target.format) {
+	case apiformat.FormatAnthropic:
+		req.Header.Set("x-api-key", target.token)
+		req.Header.Set("anthropic-version", "2023-06-01")
+	case apiformat.FormatGemini:
+		if apiformat.IsGoogleNativeBaseURL(target.platform.BaseURL) {
+			req.Header.Set(apiformat.GoogleAPIKeyHeader, target.token)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+target.token)
+		}
+	default: // openai, openai_responses
+		if apiformat.IsGoogleNativeBaseURL(target.platform.BaseURL) {
+			req.Header.Set(apiformat.GoogleAPIKeyHeader, target.token)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+target.token)
+		}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if target.rapi.CustomHeaders == "" {

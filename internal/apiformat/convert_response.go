@@ -36,6 +36,8 @@ func toCanonicalResponse(body []byte, from APIFormat, model string) ([]byte, err
 		return anthropicToOpenAIResponse(body, model)
 	case FormatGemini:
 		return geminiToOpenAIResponse(body, model)
+	case FormatOpenAIResponses:
+		return responsesToOpenAIResponse(body, model)
 	default:
 		return body, nil
 	}
@@ -248,6 +250,8 @@ func fromCanonicalResponse(body []byte, to APIFormat, model string) ([]byte, err
 		// Gemini 响应体（candidates / usageMetadata）没有 model 字段，
 		// 与 Anthropic 响应不同，所以这里没有 model 可用，也不需要。
 		return openaiToGeminiResponse(body)
+	case FormatOpenAIResponses:
+		return openaiToResponsesResponse(body, model)
 	default:
 		return body, nil
 	}

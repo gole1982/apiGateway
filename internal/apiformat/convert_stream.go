@@ -43,6 +43,15 @@ type StreamConverter struct {
 	// emitted once the choice finishes.
 	geminiToolCalls     map[int]*pendingToolCall
 	geminiToolCallOrder []int
+
+	// OpenAI Responses API state. Responses has no [DONE] sentinel and streams
+	// semantic events; these track lifecycle so we emit role/created exactly once
+	// and map tool-call deltas back to their output_index/call_id.
+	responsesCreated      bool
+	responsesRoleSent     bool
+	responsesToolIndex    int
+	responsesToolCallIDs  map[string]int
+	responsesOutCallIDs   map[int]string
 }
 
 // pendingToolCall accumulates one streamed OpenAI tool call.
@@ -60,6 +69,8 @@ func NewStreamConverter(reader io.Reader, writer io.Writer, from APIFormat, to A
 		to:                  to,
 		model:               model,
 		anthropicToolIdxMap: make(map[int]int),
+		responsesToolCallIDs: make(map[string]int),
+		responsesOutCallIDs:  make(map[int]string),
 	}
 }
 
@@ -126,6 +137,12 @@ func (sc *StreamConverter) processEventBlock(lines []string) error {
 		if sc.from == FormatOpenAI && sc.to == FormatAnthropic {
 			return nil
 		}
+		// OpenAI→Responses: Responses has no [DONE] sentinel; response.completed
+		// already closed the stream. Forwarding a bare [DONE] would be an unknown
+		// event type to a Responses client.
+		if sc.from == FormatOpenAI && sc.to == FormatOpenAIResponses {
+			return nil
+		}
 		sc.writeSSE("[DONE]")
 		return nil
 	}
@@ -142,6 +159,10 @@ func (sc *StreamConverter) processEventBlock(lines []string) error {
 		converted, err = sc.openaiChunkToAnthropic(eventData)
 	case sc.from == FormatOpenAI && sc.to == FormatGemini:
 		converted, err = sc.openaiChunkToGemini(eventData)
+	case sc.from == FormatOpenAIResponses && sc.to == FormatOpenAI:
+		converted, err = sc.responsesEventToOpenAIChunk(eventData)
+	case sc.from == FormatOpenAI && sc.to == FormatOpenAIResponses:
+		converted, err = sc.openaiChunkToResponses(eventData)
 	default:
 		// Same format or OpenAI→OpenAI: pass through.
 		converted = eventData

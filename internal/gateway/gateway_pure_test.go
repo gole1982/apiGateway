@@ -114,6 +114,33 @@ func TestPickTargetFormat(t *testing.T) {
 	}
 }
 
+// OpenAI Responses 的 usage 嵌在 response 对象里（非流式 body 与
+// response.completed 事件都是），extractUsageDetail 必须能取到。
+func TestExtractUsageDetailResponses(t *testing.T) {
+	body := `{"id":"r1","object":"response","status":"completed","output":[],"usage":{"input_tokens":12,"output_tokens":7,"total_tokens":19,"input_tokens_details":{"cached_tokens":3}}}`
+	in, out, cached := extractUsageDetail(body)
+	if in != 12 || out != 7 || cached != 3 {
+		t.Errorf("non-stream usage = (%d,%d,%d), want (12,7,3)", in, out, cached)
+	}
+	stream := "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n"
+	in, out, _ = extractUsageDetail(stream)
+	if in != 4 || out != 2 {
+		t.Errorf("stream usage = (%d,%d), want (4,2)", in, out)
+	}
+}
+
+// pickTargetFormat 支持 openai_responses：客户端要 Responses 且端点支持时零转换。
+func TestPickTargetFormatResponses(t *testing.T) {
+	rapi := models.RAPIWithPlatform{SupportedFormats: `["openai","openai_responses"]`}
+	if got := pickTargetFormat(rapi, "openai_responses"); got != "openai_responses" {
+		t.Errorf("client format not preferred: %q", got)
+	}
+	only := models.RAPIWithPlatform{SupportedFormats: `["openai_responses"]`}
+	if got := pickTargetFormat(only, "openai"); got != "openai_responses" {
+		t.Errorf("fallback = %q, want openai_responses", got)
+	}
+}
+
 // resolveUpstreamURL：探测到的精确端点优先，坏 JSON/缺 key 时回退拼接。
 func TestResolveUpstreamURL(t *testing.T) {
 	withEP := models.RAPIWithPlatform{

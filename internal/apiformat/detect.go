@@ -224,6 +224,10 @@ func buildProbeRequest(format APIFormat, model string) (body []byte, contentType
 			},
 		})
 
+	case FormatOpenAIResponses:
+		contentType = "application/json"
+		body, _ = buildResponsesProbeBody(model)
+
 	default: // OpenAI
 		contentType = "application/json"
 		body, _ = json.Marshal(map[string]interface{}{

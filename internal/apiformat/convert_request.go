@@ -58,6 +58,8 @@ func toCanonicalRequest(body []byte, from APIFormat) ([]byte, error) {
 		return anthropicToOpenAIRequest(body)
 	case FormatGemini:
 		return geminiToOpenAIRequest(body)
+	case FormatOpenAIResponses:
+		return openaiResponsesToOpenAIRequest(body)
 	default:
 		return body, nil
 	}
@@ -448,6 +450,8 @@ func fromCanonicalRequest(body []byte, to APIFormat, model string) ([]byte, erro
 		// Gemini 原生请求体的模型名在 URL 路径（models/{model}:generateContent）
 		// 而不在 body 里，所以这里没有 model 可用，也不需要。
 		return openaiToGeminiRequest(body)
+	case FormatOpenAIResponses:
+		return openaiToResponsesRequest(body, model)
 	default:
 		return body, nil
 	}

@@ -55,6 +55,7 @@ func stripKnownSuffix(u, model string) string {
 	for _, suffix := range []string{
 		"/v1/chat/completions",
 		"/v1/messages",
+		"/v1/responses",
 		"/v1beta/models/" + model + ":generateContent",
 		"/v1beta/models",
 		"/v1beta",
@@ -86,6 +87,11 @@ func BuildURLs(baseURL string, model string, format APIFormat) []string {
 		return []string{
 			fmt.Sprintf("%s/v1beta/models/%s:generateContent", u, model),
 		}
+	case FormatOpenAIResponses:
+		return []string{
+			u + "/v1/responses",
+			u + "/responses",
+		}
 	default: // OpenAI
 		return []string{
 			u + "/v1/chat/completions",
@@ -101,6 +107,8 @@ func DetectFormatFromPath(path string) APIFormat {
 		return FormatAnthropic
 	case strings.HasPrefix(path, "/v1beta/models/"):
 		return FormatGemini
+	case strings.HasPrefix(path, "/v1/responses"):
+		return FormatOpenAIResponses
 	default:
 		return FormatOpenAI
 	}

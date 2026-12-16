@@ -1854,14 +1854,58 @@ func extractUsageDetail(body string) (in, out, cached int) {
 // trying all three protocol shapes. Later matches only fill still-zero fields,
 // so a hybrid body cannot lose information.
 func usageFromObject(obj map[string]json.RawMessage) (in, out, cached int) {
+	// OpenAI Responses: the usage lives inside the response object, both for the
+	// non-streaming body ({"object":"response","usage":{...}}) and for the
+	// response.completed SSE event ({"type":"response.completed","response":{
+	// "usage":{...}}}). Promote it to the same path the rest of this function
+	// already understands (input_tokens / output_tokens / input_tokens_details).
+	if u, ok := obj["usage"]; ok {
+		var um map[string]json.RawMessage
+		if json.Unmarshal(u, &um) == nil {
+			if in == 0 {
+				in = rawInt(um["input_tokens"])
+			}
+			if out == 0 {
+				out = rawInt(um["output_tokens"])
+			}
+			if d, ok := um["input_tokens_details"]; ok {
+				var dm map[string]json.RawMessage
+				if json.Unmarshal(d, &dm) == nil && cached == 0 {
+					cached = rawInt(dm["cached_tokens"])
+				}
+			}
+		}
+	}
+	if r, ok := obj["response"]; ok {
+		var rm map[string]json.RawMessage
+		if json.Unmarshal(r, &rm) == nil {
+			if i, o, c := usageFromObject(rm); i > 0 || o > 0 || c > 0 {
+				if in == 0 {
+					in = i
+				}
+				if out == 0 {
+					out = o
+				}
+				if cached == 0 {
+					cached = c
+				}
+			}
+		}
+	}
 	// openai / anthropic share the "usage" object key.
 	if u, ok := obj["usage"]; ok {
 		var um map[string]json.RawMessage
 		if json.Unmarshal(u, &um) == nil {
 			// openai: prompt_tokens / completion_tokens / prompt_tokens_details{cached_tokens}
-			in = rawInt(um["prompt_tokens"])
-			out = rawInt(um["completion_tokens"])
-			if d, ok := um["prompt_tokens_details"]; ok {
+			// Only fill still-zero fields: the Responses branch above may already
+			// have populated them from the same object.
+			if in == 0 {
+				in = rawInt(um["prompt_tokens"])
+			}
+			if out == 0 {
+				out = rawInt(um["completion_tokens"])
+			}
+			if d, ok := um["prompt_tokens_details"]; ok && cached == 0 {
 				var dm map[string]json.RawMessage
 				if json.Unmarshal(d, &dm) == nil {
 					cached = rawInt(dm["cached_tokens"])
@@ -1918,7 +1962,7 @@ func pickTargetFormat(rapi models.RAPIWithPlatform, clientFormat string) string 
 		return clientFormat
 	}
 	// Otherwise pick the first supported format from the RAPI's list.
-	for _, f := range []string{"openai", "anthropic", "gemini"} {
+	for _, f := range []string{"openai", "anthropic", "gemini", "openai_responses"} {
 		if rapi.SupportsAPIFormat(f) {
 			return f
 		}
