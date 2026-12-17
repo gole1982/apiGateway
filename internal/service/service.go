@@ -528,6 +528,9 @@ func (s *Service) Run() error {
 	// 自动接口挂载关系，把同属性模型归并到同一个自动接口。后台跑，不阻塞启动。
 	go reconcileAutoLAPIMappings()
 
+	// 一次性：用存量模型的属性初始化属性词表（厂商/系列/版本/后缀的已知选项）。
+	go seedModelAttrOptions()
+
 	logger.DefaultConsole().Info("service", "Gateway service started successfully")
 
 	select {
@@ -1761,6 +1764,77 @@ func createWebHandler() http.Handler {
 				return
 			}
 			w.Write([]byte(`{"success":true}`))
+
+		default:
+			http.Error(w, `{"error":"method not allowed"}`, 405)
+		}
+	})
+
+	// 模型属性词表：GET 列表 / POST 新增一条路径 / DELETE 删除匹配前缀的路径及其下属。
+	// 路径 = 厂商/系列/版本/后缀，比较一律不区分大小写。词表只存"已知选项"，
+	// 模型自身的属性仍存在 rapi 表；词表用于下拉候选与"保存成选项"。
+	mux.HandleFunc("/api/model-attrs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			opts, err := db.Get().GetModelAttrOptions()
+			if err != nil {
+				writeJSONError(w, 500, err)
+				return
+			}
+			if opts == nil {
+				opts = []models.ModelAttrOption{}
+			}
+			json.NewEncoder(w).Encode(opts)
+
+		case http.MethodPost:
+			var o models.ModelAttrOption
+			if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
+				http.Error(w, `{"error":"invalid json"}`, 400)
+				return
+			}
+			if o.IsEmpty() {
+				writeJSONError(w, 400, fmt.Errorf("属性不能全空"))
+				return
+			}
+			opts, err := db.Get().GetModelAttrOptions()
+			if err != nil {
+				writeJSONError(w, 500, err)
+				return
+			}
+			opts = models.AddModelAttrOption(opts, o)
+			if err := db.Get().SetModelAttrOptions(opts); err != nil {
+				writeJSONError(w, 500, err)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"success": true, "options": opts})
+
+		case http.MethodDelete:
+			var f models.ModelAttrOption
+			// 支持 query 参数（?vendor=&series=&version=&suffix=）或 JSON body。
+			q := r.URL.Query()
+			f = models.ModelAttrOption{
+				Vendor: q.Get("vendor"), Series: q.Get("series"),
+				Version: q.Get("version"), Suffix: q.Get("suffix"),
+			}
+			if f.IsEmpty() {
+				_ = json.NewDecoder(r.Body).Decode(&f)
+			}
+			if f.IsEmpty() {
+				writeJSONError(w, 400, fmt.Errorf("删除条件不能全空"))
+				return
+			}
+			opts, err := db.Get().GetModelAttrOptions()
+			if err != nil {
+				writeJSONError(w, 500, err)
+				return
+			}
+			opts = models.RemoveModelAttrOptions(opts, f)
+			if err := db.Get().SetModelAttrOptions(opts); err != nil {
+				writeJSONError(w, 500, err)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"success": true, "options": opts})
 
 		default:
 			http.Error(w, `{"error":"method not allowed"}`, 405)
@@ -3411,6 +3485,41 @@ func ensureRAPILAPI(rapi *models.RAPI) int64 {
 		"rapi", rapi.Alias, "vendor", rapi.Vendor, "series", rapi.Series,
 		"version", rapi.Version, "suffix", rapi.Suffix, "lapi", lapi.Alias)
 	return lapi.ID
+}
+
+// seedModelAttrOptions 一次性把存量模型的属性组合灌进属性词表，让面板的
+// 级联下拉一开始就有候选。已有词表（用户手工维护过）时不覆盖。
+func seedModelAttrOptions() {
+	if db.Get().ModelAttrSeeded() {
+		return
+	}
+	opts, err := db.Get().GetModelAttrOptions()
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[ATTR] seed: read options failed", "error", err.Error())
+		return
+	}
+	rapis, err := store.A().GetRAPIs()
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[ATTR] seed: read rapis failed", "error", err.Error())
+		return
+	}
+	for _, r := range rapis {
+		o := models.ModelAttrOption{
+			Vendor: r.Vendor, Series: r.Series, Version: r.Version, Suffix: r.Suffix,
+		}
+		if o.IsEmpty() {
+			continue
+		}
+		opts = models.AddModelAttrOption(opts, o)
+	}
+	if err := db.Get().SetModelAttrOptions(opts); err != nil {
+		logger.DefaultConsole().Error("service", "[ATTR] seed: write options failed", "error", err.Error())
+		return
+	}
+	if err := db.Get().MarkModelAttrSeeded(); err != nil {
+		logger.DefaultConsole().Warn("service", "[ATTR] seed: persist flag failed", "error", err.Error())
+	}
+	logger.DefaultConsole().Info("service", "[ATTR] options seeded", "options", len(opts))
 }
 
 // rapiFromWithPlatform 把带平台信息的模型行还原成 models.RAPI，供自动映射
