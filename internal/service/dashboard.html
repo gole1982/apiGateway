@@ -2220,6 +2220,12 @@
                                 </button>
                             </li>
                             <li>
+                                <button :class="{ active: activeTab === 'attrs' }" @click="setTab('attrs')">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
+                                    模型属性
+                                </button>
+                            </li>
+                            <li>
                                 <button :class="{ active: activeTab === 'lapis' }" @click="setTab('lapis')">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
                                     接口管理
@@ -2916,6 +2922,88 @@
                     </table>
                 </div>
                 </template>
+            </div>
+
+            <!-- 3b. MODEL ATTRS tab — 模型属性维护（厂商/系列/版本/后缀） -->
+            <div v-if="activeTab === 'attrs'" class="tab-pane">
+                <div class="toolbar">
+                    <div class="search-container toolbar__search">
+                        <svg class="search-icon-svg" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+                        <input type="text" class="form-control" placeholder="模糊过滤模型 / 平台 / 属性..." v-model="attrSearchQuery">
+                    </div>
+                    <span class="chip" :class="{ active: attrOnlyUndefined }" @click="attrOnlyUndefined = !attrOnlyUndefined"
+                          title="只看系列或版本缺失的模型">只看未定义（{{ undefinedRapis.length }}）</span>
+                    <span class="u-muted-md toolbar__end">系列 + 版本即可定义模型；厂商与后缀可空。保存后自动挂入同属性接口</span>
+                </div>
+                <div class="table-responsive">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>模型（显示名）</th>
+                                <th>平台</th>
+                                <th>厂商</th>
+                                <th>系列</th>
+                                <th>版本</th>
+                                <th>后缀</th>
+                                <th>接口</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="rapi in attrFilteredRapis" :key="'at-'+rapi.id">
+                                <td style="max-width:220px;">
+                                    <span style="font-weight:600;color:var(--color-primary);font-family:var(--font-mono);">{{ rapiDisplayName(rapi) }}</span>
+                                    <div class="u-muted-xs" style="font-family:var(--font-mono);">{{ rapi.model }}</div>
+                                </td>
+                                <td class="u-nowrap">
+                                    <span class="platform-type type-static" style="max-width:110px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;">{{ getPlatformName(rapi.platform_id) }}</span>
+                                </td>
+                                <td>
+                                    <input type="text" class="form-control" style="height:28px;padding:0 8px;font-size:0.8rem;min-width:90px;"
+                                           v-model="attrEditOf(rapi).vendor" list="attr-vendor-list" placeholder="可空" autocomplete="off">
+                                </td>
+                                <td>
+                                    <input type="text" class="form-control" style="height:28px;padding:0 8px;font-size:0.8rem;min-width:90px;"
+                                           v-model="attrEditOf(rapi).series" :list="'attr-series-list-'+rapi.id" placeholder="必填" autocomplete="off">
+                                    <datalist :id="'attr-series-list-'+rapi.id">
+                                        <option v-for="s in attrSeriesOptions(attrEditOf(rapi).vendor)" :key="'as-'+s" :value="s"></option>
+                                    </datalist>
+                                </td>
+                                <td>
+                                    <input type="text" class="form-control" style="height:28px;padding:0 8px;font-size:0.8rem;min-width:80px;"
+                                           v-model="attrEditOf(rapi).version" :list="'attr-version-list-'+rapi.id" placeholder="必填" autocomplete="off">
+                                    <datalist :id="'attr-version-list-'+rapi.id">
+                                        <option v-for="v in attrVersionOptions(attrEditOf(rapi).vendor, attrEditOf(rapi).series)" :key="'av-'+v" :value="v"></option>
+                                    </datalist>
+                                </td>
+                                <td>
+                                    <input type="text" class="form-control" style="height:28px;padding:0 8px;font-size:0.8rem;min-width:90px;"
+                                           v-model="attrEditOf(rapi).suffix" :list="'attr-suffix-list-'+rapi.id" placeholder="可空" autocomplete="off">
+                                    <datalist :id="'attr-suffix-list-'+rapi.id">
+                                        <option v-for="s in attrSuffixOptions(attrEditOf(rapi).vendor, attrEditOf(rapi).series, attrEditOf(rapi).version)" :key="'asu-'+s" :value="s"></option>
+                                    </datalist>
+                                </td>
+                                <td style="max-width:150px;">
+                                    <div v-if="lapisForRapi(rapi).length" style="display:flex;flex-wrap:wrap;gap:4px;">
+                                        <span v-for="l in lapisForRapi(rapi).slice(0,2)" :key="'atl-'+rapi.id+'-'+l.id"
+                                              style="font-size:0.7rem;padding:1px 7px;border-radius:4px;background:rgba(245,158,11,0.08);color:var(--color-warning);border:1px solid rgba(245,158,11,0.25);cursor:pointer;"
+                                              @click="openDetail('lapi', l.id)">{{ l.alias }}</span>
+                                    </div>
+                                    <span v-else class="u-muted-lg">—</span>
+                                </td>
+                                <td style="white-space:nowrap;">
+                                    <button class="btn btn-primary btn-sm" :disabled="attrEditOf(rapi).saving" @click="saveRapiAttrs(rapi)">{{ attrEditOf(rapi).saving ? '保存中…' : '保存' }}</button>
+                                </td>
+                            </tr>
+                            <tr v-if="attrFilteredRapis.length === 0">
+                                <td colspan="8" style="text-align:center;color:var(--text-muted);padding:32px;">暂无模型</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <datalist id="attr-vendor-list">
+                    <option v-for="v in attrVendorOptions" :key="'avd-'+v" :value="v"></option>
+                </datalist>
             </div>
 
             <!-- 4. LAPI tab -->
@@ -4764,7 +4852,7 @@
                 // TABS
                 const activeTab = ref('dashboard');
                 const localNavOpen = ref(true); // 本地配置子菜单展开
-                const localTabs = ['platforms','keys','rapis','lapis','logs','playground'];
+                const localTabs = ['platforms','keys','rapis','attrs','lapis','logs','playground'];
                 const isLocalTabActive = computed(() => localTabs.includes(activeTab.value));
                 const gatewayLive = ref(true);
 
@@ -5147,9 +5235,20 @@
                     if ((notes || '').trim() !== '') return notes.trim();
                     return (fallback || '').trim();
                 };
+                // 显示名优先级：自定义名 → 属性（厂商/系列-版本-后缀）→ 备注 → 上游模型名。
+                // alias 在自动创建时会被写成 lower(模型名) 或 lower(属性名)，这两种是
+                // 派生值、不算自定义名；只有与它们都不同的 alias 才是用户手工起的名字。
                 const rapiDisplayName = (r) => {
                     if (!r) return '';
-                    return computeModelName(r.vendor, r.series, r.version, r.suffix, r.notes, r.model || r.alias) || '未命名模型';
+                    const computed = computeModelName(r.vendor, r.series, r.version, r.suffix, r.notes, r.model || r.alias);
+                    const alias = (r.alias || '').trim().toLowerCase();
+                    const derived = new Set([
+                        (computed || '').trim().toLowerCase(),
+                        (r.model || '').trim().toLowerCase(),
+                        (r.notes || '').trim().toLowerCase(),
+                    ].filter(Boolean));
+                    if (alias && !derived.has(alias)) return r.alias.trim();
+                    return computed || '未命名模型';
                 };
 
                 // 日志里的模型键：网关 RecordUpstreamSent 写的是 "alias [平台名]"
@@ -5211,15 +5310,153 @@
                     ? (lapis.value.find(l => Number(l.id) === Number(detail.id)) || null) : null);
 
                 // ---- 「未定义」标记与接口两标签 ----
-                // 未定义 = 四段身份（vendor/series/version/suffix）没补全。
-                // 点击「定义属性」进入模型编辑弹窗补全并保存；保存成功且四段
+                // 未定义 = 系列与版本（定义模型的最小属性）没补全；厂商与后缀可空。
+                // 点击「定义属性」进入模型编辑弹窗补全并保存；保存成功且两段
                 // 齐全后，后端 syncRAPILAPIMapping 会自动新建/加入按身份生成的
                 // 接口（source=auto），标记随之清除（它本来就是派生值，不落库）。
                 const isRapiUndefined = (r) => !!r && !(
-                    (r.vendor || '').trim() && (r.series || '').trim() &&
-                    (r.version || '').trim() && (r.suffix || '').trim()
+                    (r.series || '').trim() && (r.version || '').trim()
                 );
                 const undefinedRapis = computed(() => rapis.value.filter(isRapiUndefined));
+
+                // ---- 模型属性维护页（厂商/系列/版本/后缀，级联下拉 + 可录入）----
+                const attrSearchQuery = ref('');
+                const attrOnlyUndefined = ref(false);
+                // 每行一个可编辑副本（按 rapi.id 存），避免直接改 rapis 影响别处渲染；
+                // 用 reactive 映射而不是 computed 里的临时对象，编辑才不会在重算时丢。
+                const attrEdits = reactive({});
+                const attrEditOf = (r) => {
+                    if (!attrEdits[r.id]) {
+                        attrEdits[r.id] = {
+                            vendor: r.vendor || '',
+                            series: r.series || '',
+                            version: r.version || '',
+                            suffix: r.suffix || '',
+                            saving: false,
+                        };
+                    }
+                    return attrEdits[r.id];
+                };
+                const attrFilteredRapis = computed(() => {
+                    let list = rapis.value;
+                    if (attrOnlyUndefined.value) list = list.filter(isRapiUndefined);
+                    const q = (attrSearchQuery.value || '').trim().toLowerCase();
+                    if (q) {
+                        list = list.filter(r => {
+                            const e = attrEdits[r.id] || r;
+                            const hay = [rapiDisplayName(r), r.model, getPlatformName(r.platform_id),
+                                e.vendor, e.series, e.version, e.suffix]
+                                .join(' ').toLowerCase();
+                            return hay.includes(q);
+                        });
+                    }
+                    return list;
+                });
+                // 级联选项：厂商 → 系列 → 版本 → 后缀，均从现有模型属性里收集。
+                const attrVendorOptions = computed(() => {
+                    const set = new Set();
+                    for (const r of rapis.value) {
+                        const v = (r.vendor || '').trim();
+                        if (v) set.add(v);
+                    }
+                    return [...set].sort((a, b) => a.localeCompare(b, 'zh'));
+                });
+                const attrSeriesOptions = (vendor) => {
+                    const v = (vendor || '').trim().toLowerCase();
+                    const set = new Set();
+                    for (const r of rapis.value) {
+                        if (v && (r.vendor || '').trim().toLowerCase() !== v) continue;
+                        const s = (r.series || '').trim();
+                        if (s) set.add(s);
+                    }
+                    return [...set].sort((a, b) => a.localeCompare(b, 'zh'));
+                };
+                const attrVersionOptions = (vendor, series) => {
+                    const v = (vendor || '').trim().toLowerCase();
+                    const s = (series || '').trim().toLowerCase();
+                    const set = new Set();
+                    for (const r of rapis.value) {
+                        if (v && (r.vendor || '').trim().toLowerCase() !== v) continue;
+                        if (s && (r.series || '').trim().toLowerCase() !== s) continue;
+                        const ver = (r.version || '').trim();
+                        if (ver) set.add(ver);
+                    }
+                    return [...set].sort((a, b) => a.localeCompare(b, 'zh'));
+                };
+                const attrSuffixOptions = (vendor, series, version) => {
+                    const v = (vendor || '').trim().toLowerCase();
+                    const s = (series || '').trim().toLowerCase();
+                    const ver = (version || '').trim().toLowerCase();
+                    const set = new Set();
+                    for (const r of rapis.value) {
+                        if (v && (r.vendor || '').trim().toLowerCase() !== v) continue;
+                        if (s && (r.series || '').trim().toLowerCase() !== s) continue;
+                        if (ver && (r.version || '').trim().toLowerCase() !== ver) continue;
+                        const suf = (r.suffix || '').trim();
+                        if (suf) set.add(suf);
+                    }
+                    return [...set].sort((a, b) => a.localeCompare(b, 'zh'));
+                };
+                const saveRapiAttrs = async (row) => {
+                    const a = attrEditOf(row);
+                    if (!(a.series || '').trim() || !(a.version || '').trim()) {
+                        showToast('验证失败', '系列与版本为必填项（厂商与后缀可空）', 'error');
+                        return;
+                    }
+                    a.saving = true;
+                    try {
+                        // alias 是派生值（等于旧属性算出的名字 / 模型名 / 备注）时留空，
+                        // 让后端按新属性重新生成；只有用户手工起的自定义名才原样保留。
+                        const oldComputed = computeModelName(row.vendor, row.series, row.version, row.suffix, row.notes, row.model || row.alias);
+                        const oldAlias = (row.alias || '').trim().toLowerCase();
+                        const isCustomAlias = oldAlias && oldAlias !== (oldComputed || '').trim().toLowerCase()
+                            && oldAlias !== (row.model || '').trim().toLowerCase()
+                            && oldAlias !== (row.notes || '').trim().toLowerCase();
+                        const payload = {
+                            id: row.id,
+                            alias: isCustomAlias ? row.alias : '',
+                            model: row.model,
+                            notes: row.notes,
+                            vendor: (a.vendor || '').trim(),
+                            series: (a.series || '').trim(),
+                            version: (a.version || '').trim(),
+                            suffix: (a.suffix || '').trim(),
+                            platform_id: row.platform_id,
+                            enabled: row.enabled,
+                            available: row.available,
+                            base_cost: row.base_cost,
+                            high_cost: row.high_cost,
+                            rpm_limit: row.rpm_limit,
+                            rph_limit: row.rph_limit,
+                            rpd_limit: row.rpd_limit,
+                            tpm_limit: row.tpm_limit,
+                            tph_limit: row.tph_limit,
+                            tpd_limit: row.tpd_limit,
+                            time_period_rules: row.time_period_rules,
+                            supported_formats: row.supported_formats,
+                            custom_headers: row.custom_headers,
+                            key_ids: row.key_ids,
+                            source: row.source,
+                        };
+                        const r = await fetch('/api/rapis', {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload),
+                        });
+                        if (r.ok) {
+                            showToast('成功', `模型「${rapiDisplayName(row)}」属性已保存`, 'success');
+                            delete attrEdits[row.id];
+                            await refreshData();
+                        } else {
+                            const data = await r.json().catch(() => ({}));
+                            showToast('保存失败', data.error || `服务器返回 ${r.status}`, 'error');
+                        }
+                    } catch (e) {
+                        showToast('保存失败', '网络请求失败', 'error');
+                    } finally {
+                        a.saving = false;
+                    }
+                };
                 const openDefineAttrs = (rapi) => {
                     if (!rapi) return;
                     openDetail('rapi', rapi.id);
@@ -5578,6 +5815,7 @@
                         case 'platforms': return '平台配置管理';
                         case 'keys': return '密钥集中管理';
                         case 'rapis': return '目标模型映射';
+                        case 'attrs': return '模型属性维护';
                         case 'lapis': return '本地路由接口 (LAPI)';
                         case 'logs': return '日志追踪与故障排查';
                         case 'playground': return 'Playground 调试';
@@ -5591,6 +5829,7 @@
                         case 'platforms': return '管理外部 API 服务商，缓存 Token 及动态口令';
                         case 'keys': return '跨平台集中管理 API Key：轮换、资费、有效期与失败状态';
                         case 'rapis': return '设置模型端点、Key 能力白名单与直测验证';
+                        case 'attrs': return '手工维护模型的厂商、系列、版本与后缀；系列+版本即可定义，保存后自动挂入同属性接口';
                         case 'lapis': return '向最终用户暴露的统一别名接口，可编排冗余容灾链';
                         case 'logs': return '查询完整的请求转发时序 Trace，深度查看 failover 详细细节';
                         case 'playground': return '选平台 / 密钥 / 模型直测上游，或走本地网关模拟客户端请求';
@@ -6535,6 +6774,11 @@
                         loadPlatforms();
                         loadRapis();
                     }
+                    if (activeTab.value === 'attrs') {
+                        loadPlatforms();
+                        loadRapis();
+                        loadLapis();
+                    }
                     if (activeTab.value === 'lapis') {
                         loadRapis();
                         loadLapis();
@@ -6558,7 +6802,7 @@
                     switch (scope) {
                         case 'rapi':
                             loadRapis();
-                            if (activeTab.value === 'lapis') loadLapis();
+                            if (activeTab.value === 'lapis' || activeTab.value === 'attrs') loadLapis();
                             break;
                         case 'platform':
                             loadPlatforms();
@@ -8803,6 +9047,8 @@
                     lapiRoutesModal, editLapiRoutes, closeLapiRoutesModal, moveRouteUp, moveRouteDown, removeRoute, addRouteToChain, quickAddToChain, saveLapiRoutes,
                     // 「未定义」标记 + 接口两标签 + 自定义接口调用节点
                     isRapiUndefined, undefinedRapis, openDefineAttrs,
+                    attrSearchQuery, attrOnlyUndefined, attrFilteredRapis, attrEditOf,
+                    attrVendorOptions, attrSeriesOptions, attrVersionOptions, attrSuffixOptions, saveRapiAttrs,
                     isAutoLapi, autoLapis, customLapis, lapiTab, setLapiTab,
                     lapiNodesModal, openLapiNodes, closeLapiNodesModal, addChainNode, removeChainNode, moveChainNodeUp, moveChainNodeDown, saveLapiNodes, chainNodeLabel, chainNodeKindLabel,
                     onChainDragStart, onChainDragOver, onChainDragLeave, onChainDrop, onChainDragEnd,

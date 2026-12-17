@@ -318,12 +318,11 @@ type LAPI struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// IdentityComplete 报告模型四段命名身份（vendor/series/version/suffix）是否
-// 全部补全。四段不全的模型在面板上标记为「未定义」；用户在定义属性弹窗
-// 补全并保存即清除标记，并自动挂入（或新建）按身份生成的接口。
+// IdentityComplete 报告模型命名身份是否足以定义它：系列（series）与版本
+// （version）两段齐全即可，厂商（vendor）与后缀（suffix）可空。两段齐全的
+// 模型在面板上不再是「未定义」，并会挂入（或新建）按身份生成的接口。
 func IdentityComplete(vendor, series, version, suffix string) bool {
-	return strings.TrimSpace(vendor) != "" && strings.TrimSpace(series) != "" &&
-		strings.TrimSpace(version) != "" && strings.TrimSpace(suffix) != ""
+	return strings.TrimSpace(series) != "" && strings.TrimSpace(version) != ""
 }
 
 // LAPIChainNode 是自定义接口（source=custom）的一个调用节点：平台、Key 或

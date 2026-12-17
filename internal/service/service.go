@@ -524,6 +524,10 @@ func (s *Service) Run() error {
 	// 恢复要求连续 N 次确认，单轮无法完成，详见 catalog_sync.go。
 	go startCatalogSyncLoop(s.stopCh)
 
+	// 一次性：按新身份口径（系列+版本即可定义，厂商不参与身份）重算存量模型的
+	// 自动接口挂载关系，把同属性模型归并到同一个自动接口。后台跑，不阻塞启动。
+	go reconcileAutoLAPIMappings()
+
 	logger.DefaultConsole().Info("service", "Gateway service started successfully")
 
 	select {
@@ -3343,22 +3347,35 @@ func syncRAPILAPIMapping(rapi *models.RAPI) {
 }
 
 // ensureRAPILAPI 让模型落到某个接口上：身份匹配已有接口就加入其路由链，
-// 匹配不到就按身份新建接口。返回最终挂载的接口 ID（0 = 身份为空，不参与）。
+// 匹配不到就按身份新建接口。返回最终挂载的接口 ID（0 = 身份不完整，不参与）。
 //
-// 身份字段全空时先从模型名解析补齐。批量导入路径从来没填过这四个字段，
-// 旧实现只能靠 alias 撞运气匹配，绝大多数模型根本挂不上。
+// 身份 = 系列 + 版本（厂商、后缀可空）。系列或版本缺一段时先从上游模型名
+// 解析补齐（只补空字段，用户手工填过的身份优先）；补齐后仍不完整就不挂接口。
 func ensureRAPILAPI(rapi *models.RAPI) int64 {
-	// 只在四段全空时自动解析：用户手工填过的身份优先，不能被模型名覆盖。
-	if rapi.Vendor == "" && rapi.Series == "" && rapi.Version == "" && rapi.Suffix == "" {
+	if strings.TrimSpace(rapi.Series) == "" || strings.TrimSpace(rapi.Version) == "" {
 		vendor, series, version, suffix := models.SplitModelName(rapi.Model)
-		if vendor == "" && series == "" {
-			return 0
+		changed := false
+		if strings.TrimSpace(rapi.Vendor) == "" && vendor != "" {
+			rapi.Vendor, changed = vendor, true
 		}
-		rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix = vendor, series, version, suffix
-		if err := store.A().UpdateRAPI(rapi); err != nil {
-			logger.DefaultConsole().Error("service", "[AUTO-MAP] persist derived identity failed",
-				"rapi_id", rapi.ID, "model", rapi.Model, "error", err.Error())
+		if strings.TrimSpace(rapi.Series) == "" && series != "" {
+			rapi.Series, changed = series, true
 		}
+		if strings.TrimSpace(rapi.Version) == "" && version != "" {
+			rapi.Version, changed = version, true
+		}
+		if strings.TrimSpace(rapi.Suffix) == "" && suffix != "" {
+			rapi.Suffix, changed = suffix, true
+		}
+		if changed {
+			if err := store.A().UpdateRAPI(rapi); err != nil {
+				logger.DefaultConsole().Error("service", "[AUTO-MAP] persist derived identity failed",
+					"rapi_id", rapi.ID, "model", rapi.Model, "error", err.Error())
+			}
+		}
+	}
+	if !models.IdentityComplete(rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix) {
+		return 0
 	}
 
 	lapi, err := store.A().FindLAPIByModelIdentity(rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix)
@@ -3394,6 +3411,121 @@ func ensureRAPILAPI(rapi *models.RAPI) int64 {
 		"rapi", rapi.Alias, "vendor", rapi.Vendor, "series", rapi.Series,
 		"version", rapi.Version, "suffix", rapi.Suffix, "lapi", lapi.Alias)
 	return lapi.ID
+}
+
+// rapiFromWithPlatform 把带平台信息的模型行还原成 models.RAPI，供自动映射
+// 路径（ensureRAPILAPI / UpdateRAPI）使用。
+func rapiFromWithPlatform(w models.RAPIWithPlatform) *models.RAPI {
+	return &models.RAPI{
+		ID: w.ID, Alias: w.Alias, Model: w.Model, Notes: w.Notes,
+		Vendor: w.Vendor, Series: w.Series, ModelName: w.ModelName,
+		Version: w.Version, Suffix: w.Suffix, PlatformID: w.PlatformID,
+		Enabled: w.Enabled, Available: w.Available,
+		BaseCost: w.BaseCost, HighCost: w.HighCost,
+		RPMLimit: w.RPMLimit, RPHLimit: w.RPHLimit, RPDLimit: w.RPDLimit,
+		TPMLimit: w.TPMLimit, TPHLimit: w.TPHLimit, TPDLimit: w.TPDLimit,
+		SupportedFormats: w.SupportedFormats, TimePeriodRules: w.TimePeriodRules,
+		Source: w.Source, CustomHeaders: w.CustomHeaders, KeyIDs: w.KeyIDs, MUID: w.MUID,
+	}
+}
+
+// reconcileAutoLAPIMappings 一次性把存量模型的自动接口挂载关系按新身份口径
+// （系列+版本即可定义，厂商不参与身份）重算：同属性模型归并到同一个自动接口，
+// 重复的自动接口在链清空后删除。只动 source=auto 的接口 —— 自定义接口的
+// 调用链是用户手工编排的，不在这里被摘。身份仍不完整的模型保持现状。
+// 由 settings 标记保证只跑一次。
+func reconcileAutoLAPIMappings() {
+	const flag = "migrations.auto_lapi_identity_v2"
+	if done, _ := db.Get().GetSetting(flag); done != "" {
+		return
+	}
+	rapis, err := store.A().GetRAPIs()
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] reconcile: read rapis failed", "error", err.Error())
+		return
+	}
+	lapis, err := store.A().GetLAPIs()
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] reconcile: read lapis failed", "error", err.Error())
+		return
+	}
+	autoLAPI := make(map[int64]bool, len(lapis))
+	for _, l := range lapis {
+		if l.Source == "auto" || (l.Source == "" && (l.Vendor != "" || l.Series != "" || l.Version != "" || l.Suffix != "")) {
+			autoLAPI[l.ID] = true
+		}
+	}
+	attached := 0
+	for i := range rapis {
+		rapi := rapiFromWithPlatform(rapis[i])
+		target := ensureRAPILAPI(rapi)
+		if target == 0 {
+			continue // 身份不完整：保持现状，不摘链
+		}
+		detachRAPIFromOtherAutoLAPIs(rapi.ID, target, autoLAPI)
+		attached++
+	}
+	if err := db.Get().SetSetting(flag, "1"); err != nil {
+		logger.DefaultConsole().Warn("service", "[AUTO-MAP] reconcile: persist flag failed", "error", err.Error())
+	}
+	logger.DefaultConsole().Info("service", "[AUTO-MAP] reconcile done",
+		"rapis", len(rapis), "attached", attached)
+}
+
+// detachRAPIFromOtherAutoLAPIs 与 detachRAPIFromOtherLAPIs 同逻辑，但只从
+// source=auto 的接口里摘除模型（自定义接口的链不动）。空了的自动接口删除。
+func detachRAPIFromOtherAutoLAPIs(rapiID, keepLAPIID int64, autoLAPI map[int64]bool) {
+	lapiIDs, err := store.A().GetLAPIIDsForRAPI(rapiID)
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] reconcile: reverse lookup failed",
+			"rapi_id", rapiID, "error", err.Error())
+		return
+	}
+	affected := make([]int64, 0, len(lapiIDs))
+	for _, lapiID := range lapiIDs {
+		if lapiID != keepLAPIID && autoLAPI[lapiID] {
+			affected = append(affected, lapiID)
+		}
+	}
+	if len(affected) == 0 {
+		return
+	}
+	orders, err := store.A().GetLAPIRAPIOrdersForLAPIs(affected)
+	if err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] reconcile: read chains failed",
+			"rapi_id", rapiID, "error", err.Error())
+		return
+	}
+	chainByLAPI := make(map[int64][]int64, len(affected))
+	for _, o := range orders {
+		chainByLAPI[o.LapiID] = append(chainByLAPI[o.LapiID], o.RAPIID)
+	}
+	for _, lapiID := range affected {
+		ids := chainByLAPI[lapiID]
+		kept := make([]int64, 0, len(ids))
+		removed := false
+		for _, id := range ids {
+			if id == rapiID {
+				removed = true
+				continue
+			}
+			kept = append(kept, id)
+		}
+		if !removed {
+			continue
+		}
+		if len(kept) == 0 {
+			if err := store.A().DeleteLAPI(lapiID); err != nil {
+				logger.DefaultConsole().Error("service", "[AUTO-MAP] reconcile: delete empty lapi failed",
+					"lapi_id", lapiID, "error", err.Error())
+			}
+			continue
+		}
+		if err := store.A().SetLAPIRAPIOrder(lapiID, kept); err != nil {
+			logger.DefaultConsole().Error("service", "[AUTO-MAP] reconcile: detach failed",
+				"rapi_id", rapiID, "lapi_id", lapiID, "error", err.Error())
+		}
+	}
 }
 
 // createLAPIForIdentity 按模型身份新建接口。同名 alias 已存在时直接复用

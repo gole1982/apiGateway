@@ -1096,11 +1096,15 @@ func (s *Store) GetLAPIByAlias(alias string) (*models.LAPI, error) {
 	return &rows[0], nil
 }
 
+// FindLAPIByModelIdentity 按身份 (series, version, suffix) 找接口；厂商不参与
+// 身份。与本地 db 实现同语义：命中多条时取 id 最小的。
 func (s *Store) FindLAPIByModelIdentity(vendor, series, version, suffix string) (*models.LAPI, error) {
-	q := "select=*&vendor=eq." + url.QueryEscape(vendor) +
-		"&series=eq." + url.QueryEscape(series) +
+	if strings.TrimSpace(series) == "" && strings.TrimSpace(version) == "" {
+		return nil, nil
+	}
+	q := "select=*&series=eq." + url.QueryEscape(series) +
 		"&version=eq." + url.QueryEscape(version) +
-		"&suffix=eq." + url.QueryEscape(suffix) + "&limit=1"
+		"&suffix=eq." + url.QueryEscape(suffix) + "&order=id.asc&limit=1"
 	var rows []models.LAPI
 	if err := s.call(http.MethodGet, tblLAPI, q, nil, &rows); err != nil {
 		return nil, err

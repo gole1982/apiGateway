@@ -1889,12 +1889,17 @@ func (db *DB) GetLAPIByAlias(alias string) (*models.LAPI, error) {
 	return &u, nil
 }
 
-// FindLAPIByModelIdentity finds a LAPI whose (vendor, series, version, suffix)
-// naming identity matches the given values. Used for auto-mapping: when a new
-// RAPI is created with matching identity, it is added to this LAPI.
-// Returns nil if no match found or if all four fields are empty.
+// FindLAPIByModelIdentity finds a LAPI whose naming identity matches the given
+// values. Used for auto-mapping: when a new RAPI is created with matching
+// identity, it is added to this LAPI.
+//
+// 身份 = (series, version, suffix)：系列与版本是定义模型的最小属性，厂商可空、
+// 不参与身份。这样同一系列+版本的模型（不同平台/不同厂商）会落到同一个接口，
+// 形成故障转移链；后缀不同（如 glm-5.3 与 glm-5.3-flash）仍是不同接口。
+// 多个接口命中时取 id 最小的（最早建立的接口作为归并落点）。
+// 系列与版本都为空时返回 nil（没有身份可言）。
 func (db *DB) FindLAPIByModelIdentity(vendor, series, version, suffix string) (*models.LAPI, error) {
-	if vendor == "" && series == "" && version == "" && suffix == "" {
+	if strings.TrimSpace(series) == "" && strings.TrimSpace(version) == "" {
 		return nil, nil // No identity to match
 	}
 	db.mu.RLock()
@@ -1907,9 +1912,10 @@ func (db *DB) FindLAPIByModelIdentity(vendor, series, version, suffix string) (*
 
 	err := db.conn.QueryRow(`
 		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, COALESCE(source,'') AS source, created_at FROM lapi
-		WHERE COALESCE(vendor,'') = ? AND COALESCE(series,'') = ? AND COALESCE(version,'') = ? AND COALESCE(suffix,'') = ?
+		WHERE COALESCE(series,'') = ? AND COALESCE(version,'') = ? AND COALESCE(suffix,'') = ?
+		ORDER BY id
 		LIMIT 1
-	`, vendor, series, version, suffix).Scan(&u.ID, &u.Alias, &notes, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &sourceNull, &created)
+	`, series, version, suffix).Scan(&u.ID, &u.Alias, &notes, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &sourceNull, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		// 「没匹配到」是正常结果，不是错误：调用方（auto-map）要靠 nil 判断
 		// 该新建接口还是复用。返回 ErrNoRows 会让它把每次未命中都当成故障。
