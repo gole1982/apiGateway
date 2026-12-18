@@ -920,6 +920,19 @@
             border: 1px solid rgba(56, 189, 248, 0.20);
         }
         .plat-badge-model:hover { background: rgba(56, 189, 248, 0.20); }
+        /* 配置总览：行内操作按钮组 */
+        .ov-actions {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+            white-space: nowrap;
+        }
+        .ov-btn-danger {
+            background: rgba(239, 68, 68, 0.12);
+            color: var(--color-danger);
+            border: 1px solid rgba(239, 68, 68, 0.3);
+        }
         /* 配置总览：新增未编辑项的 new 标记 */
         .ov-new {
             display: inline-flex;
@@ -2431,7 +2444,7 @@
                     <button class="btn btn-primary btn-add toolbar__end" @click="startAddChain" title="从零配置：平台 → 密钥 → 模型">＋ 新增</button>
                 </div>
                 <p style="font-size:0.78rem;color:var(--text-muted);margin:-6px 0 14px;">
-                    平台、密钥、模型一次性展示：按字典升序排列，同类项归并显示。点击任意条目进入详情。
+                    平台、密钥、模型一次性展示：按字典升序排列，同类项归并显示。编辑、探测、测试等操作在本页直接完成。
                 </p>
 
                 <!-- 平台 -->
@@ -2450,6 +2463,7 @@
                                     <th>密钥数</th>
                                     <th>模型数</th>
                                     <th>状态</th>
+                                    <th>操作</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -2473,6 +2487,19 @@
                                             {{ p.enabled ? (p.available ? '生效' : '失效') : '禁用' }}
                                         </span>
                                     </td>
+                                    <td @click.stop>
+                                        <div class="ov-actions">
+                                            <button class="btn btn-primary btn-sm" @click="openPlatformModal(p)" title="在本页修改平台配置">修改</button>
+                                            <button class="plat-toggle" :class="p.enabled ? 'on' : 'off'" @click="togglePlatform(p)" title="启用/禁用">
+                                                <span class="plat-toggle-dot"></span>{{ p.enabled ? '生效' : '禁用' }}
+                                            </button>
+                                            <button v-if="p.enabled && !p.available" class="btn btn-sm ov-btn-danger" :disabled="p._restoring" @click="restorePlatform(p)" title="重试连接，成功则恢复生效">重试</button>
+                                            <button class="btn btn-secondary btn-sm" @click="fetchPlatformModels(p)" title="拉取该平台上游模型目录并导入">发现模型</button>
+                                            <button class="btn btn-secondary btn-sm" :disabled="p._probing" @click="probePlatformInPage(p)" title="探测该平台各 Key 的上游模型目录，检查授权偏差">
+                                                {{ p._probing ? '探测中…' : '探测' }}
+                                            </button>
+                                        </div>
+                                    </td>
                                 </tr>
                             </tbody>
                         </table>
@@ -2495,6 +2522,7 @@
                                     <th>密钥</th>
                                     <th>资费</th>
                                     <th>状态</th>
+                                    <th>操作</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -2514,6 +2542,18 @@
                                     </td>
                                     <td class="u-nowrap">
                                         <span :style="keyBadgeStyle(k)" :title="keyCooldownTitle(k)" style="font-size:0.74rem;">{{ keyHealthLabel(k) }}</span>
+                                    </td>
+                                    <td @click.stop>
+                                        <div class="ov-actions">
+                                            <button class="btn btn-primary btn-sm" @click="openKeyModal(k)" title="在本页修改密钥属性">修改</button>
+                                            <button class="plat-toggle" :class="k.enabled ? 'on' : 'off'" @click="toggleKeyFlat(k)" title="启用/禁用">
+                                                <span class="plat-toggle-dot"></span>{{ k.enabled ? '生效' : '禁用' }}
+                                            </button>
+                                            <button v-if="k.failure_type === 2" class="btn btn-secondary btn-sm" @click="probeKeyFlat(k)" title="重置失败状态（会发探测请求验证 key 是否恢复）">重置状态</button>
+                                            <button class="btn btn-secondary btn-sm btn-icon" @click="copyKeyToken(k)" title="复制密钥">
+                                                <svg style="width:13px;height:13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                                            </button>
+                                        </div>
                                     </td>
                                 </tr>
                             </tbody>
@@ -2536,6 +2576,7 @@
                                     <th>模型</th>
                                     <th>上游模型名</th>
                                     <th>状态</th>
+                                    <th>操作</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -2553,6 +2594,18 @@
                                             <span class="plat-toggle-dot"></span>
                                             {{ r.enabled ? (r.available ? '生效' : '失效') : '禁用' }}
                                         </span>
+                                    </td>
+                                    <td @click.stop>
+                                        <div class="ov-actions">
+                                            <button class="btn btn-primary btn-sm" @click="openRapiModal(r)" title="在本页修改模型配置">修改</button>
+                                            <button class="plat-toggle" :class="r.enabled ? 'on' : 'off'" @click="toggleRapi(r)" title="启用/禁用">
+                                                <span class="plat-toggle-dot"></span>{{ r.enabled ? '生效' : '禁用' }}
+                                            </button>
+                                            <button v-if="r.enabled && !r.available" class="btn btn-sm ov-btn-danger" @click="restoreRapi(r)" title="重试连接，成功则恢复生效">重试</button>
+                                            <button class="btn btn-secondary btn-sm" :disabled="r._testing" @click="testRapiInPage(r)" title="直测该模型（/api/rapis/test），不跳转页面">
+                                                {{ r._testing ? '测试中…' : '测试' }}
+                                            </button>
+                                        </div>
                                     </td>
                                 </tr>
                             </tbody>
@@ -7072,11 +7125,12 @@
                             break;
                         case 'platform':
                             loadPlatforms();
-                            if (activeTab.value === 'rapis' || activeTab.value === 'keys') loadRapis();
+                            if (activeTab.value === 'rapis' || activeTab.value === 'keys' || activeTab.value === 'overview') loadRapis();
+                            if (activeTab.value === 'overview') loadKeys();
                             break;
                         case 'key':
                             loadKeys();
-                            if (activeTab.value === 'rapis') loadRapis();
+                            if (activeTab.value === 'rapis' || activeTab.value === 'overview') loadRapis();
                             break;
                         case 'lapi':
                         case 'lapi-chain':
@@ -7170,6 +7224,58 @@
                         showToast('错误', '网络异常，重试失败', 'error');
                     } finally {
                         plat._restoring = false;
+                    }
+                };
+
+                // 配置总览页内操作：探测平台（/api/probe-keys-models）与直测模型（/api/rapis/test），
+                // 全部在本页完成，不跳转到 Playground 或模型页。
+                const probePlatformInPage = async (plat) => {
+                    if (!plat || plat._probing) return;
+                    plat._probing = true;
+                    try {
+                        const r = await fetch(`/api/probe-keys-models?platform_id=${plat.id}`, { method: 'POST' });
+                        const d = await r.json().catch(() => ({}));
+                        if (!r.ok) {
+                            showToast('探测失败', d.error || `服务器返回 ${r.status}`, 'error');
+                        } else {
+                            const over = d.over_granted_total || 0;
+                            const under = d.under_granted_total || 0;
+                            const failed = d.failed_keys || 0;
+                            const unprobed = d.unprobed_keys || 0;
+                            const parts = [];
+                            if (over) parts.push(`过度授权 ${over}`);
+                            if (under) parts.push(`授权不足 ${under}`);
+                            if (failed) parts.push(`失败 Key ${failed}`);
+                            if (unprobed) parts.push(`未探测 Key ${unprobed}`);
+                            const healthy = d.healthy ? '授权一致' : (parts.join('，') || '存在偏差');
+                            showToast(d.healthy ? '探测通过' : '探测完成', `平台「${plat.name}」：${healthy}`, d.healthy ? 'success' : 'warning');
+                        }
+                    } catch (e) {
+                        showToast('探测失败', '网络请求失败', 'error');
+                    } finally {
+                        plat._probing = false;
+                    }
+                };
+
+                const testRapiInPage = async (rapi) => {
+                    if (!rapi || rapi._testing) return;
+                    rapi._testing = true;
+                    try {
+                        const r = await fetch('/api/rapis/test', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ rapi_id: rapi.id })
+                        });
+                        const d = await r.json().catch(() => ({}));
+                        if (r.ok) {
+                            showToast('测试通过', `状态码 ${d.status}，延迟 ${d.latency_ms} ms`, 'success');
+                        } else {
+                            showToast('测试失败', d.error || '上游无响应', 'error');
+                        }
+                    } catch (e) {
+                        showToast('测试失败', '网络请求失败', 'error');
+                    } finally {
+                        rapi._testing = false;
                     }
                 };
 
@@ -9261,6 +9367,7 @@
                     filteredPlatforms, sortedPlatforms,
                     overviewPlatforms, overviewKeys, overviewModels,
                     isNewItem, markEdited,
+                    probePlatformInPage, testRapiInPage,
                     filteredRapis, sortedRapis,
                     filteredLapis, sortedLapis,
                     filteredLogs,
