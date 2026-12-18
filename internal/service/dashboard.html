@@ -920,14 +920,7 @@
             border: 1px solid rgba(56, 189, 248, 0.20);
         }
         .plat-badge-model:hover { background: rgba(56, 189, 248, 0.20); }
-        /* 配置总览：行内操作按钮组 */
-        .ov-actions {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            flex-wrap: wrap;
-            white-space: nowrap;
-        }
+        /* 配置总览：弹窗内操作按钮的警示样式 */
         .ov-btn-danger {
             background: rgba(239, 68, 68, 0.12);
             color: var(--color-danger);
@@ -2444,7 +2437,7 @@
                     <button class="btn btn-primary btn-add toolbar__end" @click="startAddChain" title="从零配置：平台 → 密钥 → 模型">＋ 新增</button>
                 </div>
                 <p style="font-size:0.78rem;color:var(--text-muted);margin:-6px 0 14px;">
-                    平台、密钥、模型一次性展示：按字典升序排列，同类项归并显示。编辑、探测、测试等操作在本页直接完成。
+                    平台、密钥、模型一次性展示：按字典升序排列，同类项归并显示。点击任意一行打开编辑弹窗，编辑、启停、探测、测试都在弹窗内完成。
                 </p>
 
                 <!-- 平台 -->
@@ -2463,11 +2456,10 @@
                                     <th>密钥数</th>
                                     <th>模型数</th>
                                     <th>状态</th>
-                                    <th>操作</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                <tr v-for="p in overviewPlatforms" :key="'ovp-'+p.id" class="u-pointer" @click="openDetail('platform', p.id)">
+                                <tr v-for="p in overviewPlatforms" :key="'ovp-'+p.id" class="u-pointer" @click="openPlatformModal(p)">
                                     <td style="max-width:320px;">
                                         <span style="font-weight:600;color:var(--color-primary);">{{ p.name }}</span>
                                         <span v-if="isNewItem('platform', p.id)" class="ov-new" title="新增后尚未编辑">new</span>
@@ -2486,19 +2478,6 @@
                                             <span class="plat-toggle-dot"></span>
                                             {{ p.enabled ? (p.available ? '生效' : '失效') : '禁用' }}
                                         </span>
-                                    </td>
-                                    <td @click.stop>
-                                        <div class="ov-actions">
-                                            <button class="btn btn-primary btn-sm" @click="openPlatformModal(p)" title="在本页修改平台配置">修改</button>
-                                            <button class="plat-toggle" :class="p.enabled ? 'on' : 'off'" @click="togglePlatform(p)" title="启用/禁用">
-                                                <span class="plat-toggle-dot"></span>{{ p.enabled ? '生效' : '禁用' }}
-                                            </button>
-                                            <button v-if="p.enabled && !p.available" class="btn btn-sm ov-btn-danger" :disabled="p._restoring" @click="restorePlatform(p)" title="重试连接，成功则恢复生效">重试</button>
-                                            <button class="btn btn-secondary btn-sm" @click="fetchPlatformModels(p)" title="拉取该平台上游模型目录并导入">发现模型</button>
-                                            <button class="btn btn-secondary btn-sm" :disabled="p._probing" @click="probePlatformInPage(p)" title="探测该平台各 Key 的上游模型目录，检查授权偏差">
-                                                {{ p._probing ? '探测中…' : '探测' }}
-                                            </button>
-                                        </div>
                                     </td>
                                 </tr>
                             </tbody>
@@ -2522,11 +2501,10 @@
                                     <th>密钥</th>
                                     <th>资费</th>
                                     <th>状态</th>
-                                    <th>操作</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                <tr v-for="k in overviewKeys" :key="'ovk-'+k.id" class="u-pointer" @click="openDetail('key', k.id)">
+                                <tr v-for="k in overviewKeys" :key="'ovk-'+k.id" class="u-pointer" @click="openKeyModal(k)">
                                     <td class="u-nowrap">
                                         <span class="platform-type type-static" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;">{{ k.platform_name || getPlatformName(k.platform_id) }}</span>
                                     </td>
@@ -2542,18 +2520,6 @@
                                     </td>
                                     <td class="u-nowrap">
                                         <span :style="keyBadgeStyle(k)" :title="keyCooldownTitle(k)" style="font-size:0.74rem;">{{ keyHealthLabel(k) }}</span>
-                                    </td>
-                                    <td @click.stop>
-                                        <div class="ov-actions">
-                                            <button class="btn btn-primary btn-sm" @click="openKeyModal(k)" title="在本页修改密钥属性">修改</button>
-                                            <button class="plat-toggle" :class="k.enabled ? 'on' : 'off'" @click="toggleKeyFlat(k)" title="启用/禁用">
-                                                <span class="plat-toggle-dot"></span>{{ k.enabled ? '生效' : '禁用' }}
-                                            </button>
-                                            <button v-if="k.failure_type === 2" class="btn btn-secondary btn-sm" @click="probeKeyFlat(k)" title="重置失败状态（会发探测请求验证 key 是否恢复）">重置状态</button>
-                                            <button class="btn btn-secondary btn-sm btn-icon" @click="copyKeyToken(k)" title="复制密钥">
-                                                <svg style="width:13px;height:13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                                            </button>
-                                        </div>
                                     </td>
                                 </tr>
                             </tbody>
@@ -2576,11 +2542,10 @@
                                     <th>模型</th>
                                     <th>上游模型名</th>
                                     <th>状态</th>
-                                    <th>操作</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                <tr v-for="r in overviewModels" :key="'ovr-'+r.id" class="u-pointer" @click="openDetail('rapi', r.id)">
+                                <tr v-for="r in overviewModels" :key="'ovr-'+r.id" class="u-pointer" @click="openRapiModal(r)">
                                     <td class="u-nowrap">
                                         <span class="platform-type type-static" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;">{{ getPlatformName(r.platform_id) }}</span>
                                     </td>
@@ -2594,18 +2559,6 @@
                                             <span class="plat-toggle-dot"></span>
                                             {{ r.enabled ? (r.available ? '生效' : '失效') : '禁用' }}
                                         </span>
-                                    </td>
-                                    <td @click.stop>
-                                        <div class="ov-actions">
-                                            <button class="btn btn-primary btn-sm" @click="openRapiModal(r)" title="在本页修改模型配置">修改</button>
-                                            <button class="plat-toggle" :class="r.enabled ? 'on' : 'off'" @click="toggleRapi(r)" title="启用/禁用">
-                                                <span class="plat-toggle-dot"></span>{{ r.enabled ? '生效' : '禁用' }}
-                                            </button>
-                                            <button v-if="r.enabled && !r.available" class="btn btn-sm ov-btn-danger" @click="restoreRapi(r)" title="重试连接，成功则恢复生效">重试</button>
-                                            <button class="btn btn-secondary btn-sm" :disabled="r._testing" @click="testRapiInPage(r)" title="直测该模型（/api/rapis/test），不跳转页面">
-                                                {{ r._testing ? '测试中…' : '测试' }}
-                                            </button>
-                                        </div>
                                     </td>
                                 </tr>
                             </tbody>
@@ -4069,6 +4022,24 @@
                                     </button>
                                 </div>
                             </div>
+
+                            <!-- 平台操作：启用/禁用、重试、探测（仅编辑已有平台时显示，全部在弹窗内完成） -->
+                            <div v-if="platformModal.item" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:14px;padding-top:14px;border-top:1px dashed rgba(255,255,255,0.1);">
+                                <span style="font-weight:600;font-size:0.86rem;">平台操作</span>
+                                <button type="button" class="plat-toggle" :class="platformModal.item.enabled ? 'on' : 'off'"
+                                        @click="togglePlatform(platformModal.item)" title="启用/禁用该平台">
+                                    <span class="plat-toggle-dot"></span>{{ platformModal.item.enabled ? '生效' : '禁用' }}
+                                </button>
+                                <button v-if="platformModal.item.enabled && !platformModal.item.available"
+                                        type="button" class="btn btn-sm ov-btn-danger" :disabled="platformModal.item._restoring"
+                                        @click="restorePlatform(platformModal.item)" title="重试连接，成功则恢复生效">重试</button>
+                                <button type="button" class="btn btn-secondary btn-sm" :disabled="platformModal.item._probing"
+                                        @click="probePlatformInPage(platformModal.item)" title="探测该平台各 Key 的上游模型目录，检查授权偏差">
+                                    {{ platformModal.item._probing ? '探测中…' : '探测' }}
+                                </button>
+                                <span v-if="platformModal.item.enabled && !platformModal.item.available && platformModal.item.unavailable_reason"
+                                      style="font-size:0.76rem;color:var(--color-danger);">{{ platformModal.item.unavailable_reason }}</span>
+                            </div>
                         </div>
 
                     </div>
@@ -4129,6 +4100,22 @@
                                 <input type="date" class="form-control" v-model="keyModal.form.expires_at" title="留空=永久">
                                 <small style="color:var(--text-muted);font-size:0.77rem;margin-top:3px;display:block;">留空 = 永久；到期后 Key 自动禁用</small>
                             </div>
+                        </div>
+
+                        <!-- 密钥操作：启用/禁用、重置状态、复制（仅编辑已有密钥时显示，全部在弹窗内完成） -->
+                        <div v-if="keyModal.item" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:14px;padding-top:14px;border-top:1px dashed rgba(255,255,255,0.1);">
+                            <span style="font-weight:600;font-size:0.86rem;">密钥操作</span>
+                            <button type="button" class="plat-toggle" :class="keyModal.item.enabled ? 'on' : 'off'"
+                                    @click="toggleKeyFlat(keyModal.item)" title="启用/禁用该密钥">
+                                <span class="plat-toggle-dot"></span>{{ keyModal.item.enabled ? '生效' : '禁用' }}
+                            </button>
+                            <button v-if="keyModal.item.failure_type === 2" type="button" class="btn btn-secondary btn-sm"
+                                    @click="probeKeyFlat(keyModal.item)" title="重置失败状态（会发探测请求验证 key 是否恢复）">重置状态</button>
+                            <button type="button" class="btn btn-secondary btn-sm" @click="copyKeyToken(keyModal.item)" title="复制密钥明文">
+                                <svg style="width:13px;height:13px;vertical-align:middle;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                                复制密钥
+                            </button>
+                            <span :style="keyBadgeStyle(keyModal.item)" style="font-size:0.74rem;">{{ keyHealthLabel(keyModal.item) }}</span>
                         </div>
                     </div>
                     <div class="modal-footer">
@@ -4240,6 +4227,23 @@
                                     <svg style="width:13px;height:13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
                                 </button>
                             </div>
+                        </div>
+
+                        <!-- 模型操作：启用/禁用、重试、测试（仅编辑已有模型时显示，全部在弹窗内完成） -->
+                        <div v-if="rapiModal.item" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:16px;padding-top:16px;border-top:1px dashed rgba(255,255,255,0.1);">
+                            <span style="font-weight:600;font-size:0.86rem;">模型操作</span>
+                            <button type="button" class="plat-toggle" :class="rapiModal.item.enabled ? 'on' : 'off'"
+                                    @click="toggleRapi(rapiModal.item)" title="启用/禁用该模型">
+                                <span class="plat-toggle-dot"></span>{{ rapiModal.item.enabled ? '生效' : '禁用' }}
+                            </button>
+                            <button v-if="rapiModal.item.enabled && !rapiModal.item.available" type="button"
+                                    class="btn btn-sm ov-btn-danger" @click="restoreRapi(rapiModal.item)" title="重试连接，成功则恢复生效">重试</button>
+                            <button type="button" class="btn btn-secondary btn-sm" :disabled="rapiModal.item._testing"
+                                    @click="testRapiInPage(rapiModal.item)" title="直测该模型（/api/rapis/test），不跳转页面">
+                                {{ rapiModal.item._testing ? '测试中…' : '测试' }}
+                            </button>
+                            <span v-if="rapiModal.item.enabled && !rapiModal.item.available && rapiModal.item.unavailable_reason"
+                                  style="font-size:0.76rem;color:var(--color-danger);">{{ rapiModal.item.unavailable_reason }}</span>
                         </div>
                     </div>
                     <div class="modal-footer">
