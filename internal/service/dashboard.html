@@ -920,6 +920,24 @@
             border: 1px solid rgba(56, 189, 248, 0.20);
         }
         .plat-badge-model:hover { background: rgba(56, 189, 248, 0.20); }
+        /* 配置总览：新增未编辑项的 new 标记 */
+        .ov-new {
+            display: inline-flex;
+            align-items: center;
+            margin: 0 6px 0 4px;
+            padding: 0 5px;
+            border-radius: 4px;
+            font-size: 0.64rem;
+            font-weight: 800;
+            letter-spacing: 0.4px;
+            text-transform: uppercase;
+            font-family: var(--font-mono);
+            color: #052e16;
+            background: #4ade80;
+            border: 1px solid rgba(74, 222, 128, 0.6);
+            vertical-align: middle;
+            white-space: nowrap;
+        }
         .plat-fmt-icons {
             display: inline-flex;
             gap: 3px;
@@ -2199,6 +2217,12 @@
                         </button>
                         <ul v-show="localNavOpen" class="nav-sub">
                             <li>
+                                <button :class="{ active: activeTab === 'overview' }" @click="setTab('overview')">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                                    配置总览
+                                </button>
+                            </li>
+                            <li>
                                 <button :class="{ active: activeTab === 'platforms' }" @click="setTab('platforms')">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 10h16M4 14h16M4 18h16M4 6h16"/></svg>
                                     平台管理
@@ -2397,6 +2421,146 @@
 
             </div>
 
+            <!-- 1b. OVERVIEW tab — 平台 / 密钥 / 模型 一屏总览 -->
+            <div v-if="activeTab === 'overview'" class="tab-pane">
+                <div class="toolbar">
+                    <div class="search-container toolbar__search">
+                        <svg class="search-icon-svg" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+                        <input type="text" class="form-control" placeholder="模糊过滤平台、密钥或模型..." v-model="overviewSearchQuery">
+                    </div>
+                    <button class="btn btn-primary btn-add toolbar__end" @click="startAddChain" title="从零配置：平台 → 密钥 → 模型">＋ 新增</button>
+                </div>
+                <p style="font-size:0.78rem;color:var(--text-muted);margin:-6px 0 14px;">
+                    平台、密钥、模型一次性展示：按字典升序排列，同类项归并显示。点击任意条目进入详情。
+                </p>
+
+                <!-- 平台 -->
+                <div class="glass-card" style="padding:16px 18px;margin-bottom:14px;">
+                    <div class="card-header-row" style="margin-bottom:10px;">
+                        <span class="card-title">平台 <span class="u-muted-sm" style="font-weight:400;">×{{ overviewPlatforms.length }}</span></span>
+                        <span class="u-muted-md">按名称字典升序</span>
+                    </div>
+                    <div v-if="overviewPlatforms.length === 0" style="font-size:0.82rem;color:var(--text-muted);">暂无平台</div>
+                    <div v-else class="table-responsive">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>平台</th>
+                                    <th>协议</th>
+                                    <th>密钥数</th>
+                                    <th>模型数</th>
+                                    <th>状态</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="p in overviewPlatforms" :key="'ovp-'+p.id" class="u-pointer" @click="openDetail('platform', p.id)">
+                                    <td style="max-width:320px;">
+                                        <span style="font-weight:600;color:var(--color-primary);">{{ p.name }}</span>
+                                        <span v-if="isNewItem('platform', p.id)" class="ov-new" title="新增后尚未编辑">new</span>
+                                        <div v-if="p.base_url" style="font-size:0.74rem;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" :title="p.base_url">{{ p.base_url }}</div>
+                                    </td>
+                                    <td>
+                                        <span v-if="p._platformFormats && p._platformFormats.length" class="plat-fmt-icons" :title="p._platformFormats.map(fmtLabel).join('、')">
+                                            <span v-for="f in p._platformFormats" :key="f" class="plat-fmt-icon" :class="'fmt-' + f" :title="fmtLabel(f)">{{ fmtGlyph(f) }}</span>
+                                        </span>
+                                        <span v-else class="u-muted-lg">—</span>
+                                    </td>
+                                    <td style="font-family:var(--font-mono);">{{ (p._keys && p._keys.length) || 0 }}</td>
+                                    <td style="font-family:var(--font-mono);">{{ getPlatformRapiCount(p.id) }}</td>
+                                    <td>
+                                        <span :class="['plat-toggle', p.enabled ? (p.available ? 'on' : 'invalid') : 'off']" class="u-noevents">
+                                            <span class="plat-toggle-dot"></span>
+                                            {{ p.enabled ? (p.available ? '生效' : '失效') : '禁用' }}
+                                        </span>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- 密钥（按平台归并） -->
+                <div class="glass-card" style="padding:16px 18px;margin-bottom:14px;">
+                    <div class="card-header-row" style="margin-bottom:10px;">
+                        <span class="card-title">密钥 <span class="u-muted-sm" style="font-weight:400;">×{{ overviewKeys.length }}</span></span>
+                        <span class="u-muted-md">按平台归并，平台内按标签字典升序</span>
+                    </div>
+                    <div v-if="overviewKeys.length === 0" style="font-size:0.82rem;color:var(--text-muted);">暂无密钥</div>
+                    <div v-else class="table-responsive">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>平台</th>
+                                    <th>#</th>
+                                    <th>密钥</th>
+                                    <th>资费</th>
+                                    <th>状态</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="k in overviewKeys" :key="'ovk-'+k.id" class="u-pointer" @click="openDetail('key', k.id)">
+                                    <td class="u-nowrap">
+                                        <span class="platform-type type-static" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;">{{ k.platform_name || getPlatformName(k.platform_id) }}</span>
+                                    </td>
+                                    <td style="font-family:var(--font-mono);color:var(--color-secondary);font-weight:700;">{{ k.key_index }}</td>
+                                    <td style="max-width:260px;">
+                                        <span v-if="isNewItem('key', k.id)" class="ov-new" title="新增后尚未编辑">new</span>
+                                        <span style="font-family:var(--font-mono);color:var(--text-muted);">{{ maskToken(k.token) }}</span>
+                                        <span v-if="k.label" style="margin-left:8px;font-size:0.78rem;color:var(--text-secondary);">{{ k.label }}</span>
+                                    </td>
+                                    <td>
+                                        <span v-if="k.is_free" style="font-size:0.7rem;padding:1px 8px;border-radius:12px;font-weight:600;background:rgba(168,85,247,0.1);color:var(--color-primary,#a855f7);border:1px solid rgba(168,85,247,0.3);">免费</span>
+                                        <span v-else style="font-size:0.7rem;padding:1px 8px;border-radius:12px;font-weight:600;background:rgba(100,116,139,0.1);color:var(--text-secondary);border:1px solid rgba(100,116,139,0.25);">付费</span>
+                                    </td>
+                                    <td class="u-nowrap">
+                                        <span :style="keyBadgeStyle(k)" :title="keyCooldownTitle(k)" style="font-size:0.74rem;">{{ keyHealthLabel(k) }}</span>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- 模型（按平台归并） -->
+                <div class="glass-card" style="padding:16px 18px;margin-bottom:14px;">
+                    <div class="card-header-row" style="margin-bottom:10px;">
+                        <span class="card-title">模型 <span class="u-muted-sm" style="font-weight:400;">×{{ overviewModels.length }}</span></span>
+                        <span class="u-muted-md">按平台归并，平台内按显示名字典升序</span>
+                    </div>
+                    <div v-if="overviewModels.length === 0" style="font-size:0.82rem;color:var(--text-muted);">暂无模型</div>
+                    <div v-else class="table-responsive">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>平台</th>
+                                    <th>模型</th>
+                                    <th>上游模型名</th>
+                                    <th>状态</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="r in overviewModels" :key="'ovr-'+r.id" class="u-pointer" @click="openDetail('rapi', r.id)">
+                                    <td class="u-nowrap">
+                                        <span class="platform-type type-static" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;">{{ getPlatformName(r.platform_id) }}</span>
+                                    </td>
+                                    <td style="max-width:280px;">
+                                        <span v-if="isNewItem('rapi', r.id)" class="ov-new" title="新增后尚未编辑">new</span>
+                                        <span style="font-family:var(--font-mono);font-weight:600;color:var(--color-primary);">{{ rapiDisplayName(r) }}</span>
+                                    </td>
+                                    <td style="font-family:var(--font-mono);color:var(--text-muted);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" :title="r.model">{{ r.model || '—' }}</td>
+                                    <td>
+                                        <span :class="['plat-toggle', r.enabled ? (r.available ? 'on' : 'invalid') : 'off']" class="u-noevents">
+                                            <span class="plat-toggle-dot"></span>
+                                            {{ r.enabled ? (r.available ? '生效' : '失效') : '禁用' }}
+                                        </span>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
             <!-- 2. PLATFORMS tab -->
             <div v-if="activeTab === 'platforms'" class="tab-pane">
                 <!-- 平台详情页：完整信息 + 关联实体 + 操作按钮（修改/删除需先点"修改"） -->
@@ -2486,7 +2650,7 @@
                         <svg class="search-icon-svg" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
                         <input type="text" class="form-control" placeholder="模糊过滤平台名称或地址..." v-model="platformSearchQuery">
                     </div>
-                    <button class="btn btn-primary btn-add toolbar__end" @click="openPlatformModal(null)">+ 添加平台</button>
+                    <button class="btn btn-primary btn-add toolbar__end" @click="startAddChain" title="添加平台后继续填写密钥与模型">+ 添加平台</button>
                 </div>
                 <div class="table-responsive">
                     <table>
@@ -4854,7 +5018,7 @@
                 // TABS
                 const activeTab = ref('dashboard');
                 const localNavOpen = ref(true); // 本地配置子菜单展开
-                const localTabs = ['platforms','keys','rapis','attrs','lapis','logs','playground'];
+                const localTabs = ['overview','platforms','keys','rapis','attrs','lapis','logs','playground'];
                 const isLocalTabActive = computed(() => localTabs.includes(activeTab.value));
                 const gatewayLive = ref(true);
 
@@ -5035,7 +5199,47 @@
                 
                 // SEARCH & FILTERS
                 const platformSearchQuery = ref('');
+                const overviewSearchQuery = ref('');
                 const rapiSearchQuery = ref('');
+
+                // 「新增未编辑」标记：记录用户点过编辑的实体 id（localStorage，按类型分开存）。
+                // 首次运行（无记录）时把当前已有实体记为基线，之后新增的才显示 new；
+                // 点过编辑（打开编辑弹窗）即写入记录，new 标记消失、不再置顶。
+                const editedStoreKey = {
+                    platform: 'apigw_edited_platforms_v1',
+                    key: 'apigw_edited_keys_v1',
+                    rapi: 'apigw_edited_rapis_v1',
+                };
+                const editedIDs = reactive({ platform: [], key: [], rapi: [] });
+                const readEditedSet = (kind) => {
+                    try {
+                        const raw = localStorage.getItem(editedStoreKey[kind]);
+                        if (raw === null) return null;
+                        const arr = JSON.parse(raw);
+                        return Array.isArray(arr) ? arr.map(String) : [];
+                    } catch (_) { return []; }
+                };
+                const writeEditedSet = (kind, arr) => {
+                    try { localStorage.setItem(editedStoreKey[kind], JSON.stringify(arr)); } catch (_) {}
+                };
+                const seedEditedBaseline = (kind, list) => {
+                    if (readEditedSet(kind) !== null) return;
+                    editedIDs[kind] = (list || []).map((x) => String(x.id));
+                    writeEditedSet(kind, editedIDs[kind]);
+                };
+                const markEdited = (kind, id) => {
+                    if (id === undefined || id === null) return;
+                    const s = String(id);
+                    if (editedIDs[kind].includes(s)) return;
+                    editedIDs[kind].push(s);
+                    writeEditedSet(kind, editedIDs[kind]);
+                };
+                const isNewItem = (kind, id) => !editedIDs[kind].includes(String(id));
+                // 启动时把已记录的「已编辑」集合读进内存（无记录则等首次加载时建基线）。
+                ['platform', 'key', 'rapi'].forEach((kind) => {
+                    const s = readEditedSet(kind);
+                    if (s !== null) editedIDs[kind] = s;
+                });
                 const lapiSearchQuery = ref('');
                 const lapiRouteSearch = ref('');
                 const importSearchQuery = ref('');
@@ -5683,6 +5887,51 @@
                     [...filteredPlatforms.value].sort((a, b) => platformRank(a) - platformRank(b))
                 );
 
+                // 配置总览：平台 / 密钥 / 模型 三块一次性展示。
+                // 排序口径：未编辑的新增项置顶（带 new 标记），其余按字典升序
+                // （localeCompare 'zh'）；同类项归并 = 密钥、模型先按所属平台名归并，
+                // 再在平台内按自身名称升序。
+                const overviewHit = (q, ...vals) => !q || vals.some((v) => (v || '').toLowerCase().includes(q));
+                const overviewPlatforms = computed(() => {
+                    const q = (overviewSearchQuery.value || '').trim().toLowerCase();
+                    return [...platforms.value]
+                        .filter((p) => overviewHit(q, p.name, p.base_url, p.notes))
+                        .sort((a, b) => {
+                            const na = isNewItem('platform', a.id) ? 0 : 1;
+                            const nb = isNewItem('platform', b.id) ? 0 : 1;
+                            if (na !== nb) return na - nb;
+                            return (a.name || '').localeCompare(b.name || '', 'zh');
+                        });
+                });
+                const overviewKeys = computed(() => {
+                    const q = (overviewSearchQuery.value || '').trim().toLowerCase();
+                    const platName = (k) => k.platform_name || getPlatformName(k.platform_id);
+                    return [...keysList.value]
+                        .filter((k) => overviewHit(q, platName(k), k.label, k.token))
+                        .sort((a, b) => {
+                            const na = isNewItem('key', a.id) ? 0 : 1;
+                            const nb = isNewItem('key', b.id) ? 0 : 1;
+                            if (na !== nb) return na - nb;
+                            const d = (platName(a) || '').localeCompare(platName(b) || '', 'zh');
+                            if (d !== 0) return d;
+                            return (a.label || ('#' + a.key_index)).localeCompare(b.label || ('#' + b.key_index), 'zh');
+                        });
+                });
+                const overviewModels = computed(() => {
+                    const q = (overviewSearchQuery.value || '').trim().toLowerCase();
+                    const platName = (r) => getPlatformName(r.platform_id);
+                    return [...rapis.value]
+                        .filter((r) => overviewHit(q, platName(r), rapiDisplayName(r), r.model))
+                        .sort((a, b) => {
+                            const na = isNewItem('rapi', a.id) ? 0 : 1;
+                            const nb = isNewItem('rapi', b.id) ? 0 : 1;
+                            if (na !== nb) return na - nb;
+                            const d = (platName(a) || '').localeCompare(platName(b) || '', 'zh');
+                            if (d !== 0) return d;
+                            return (rapiDisplayName(a) || '').localeCompare(rapiDisplayName(b) || '', 'zh');
+                        });
+                });
+
                 const rapiPlatformFilter = ref('');
                 const filteredRapis = computed(() => {
                     let list = rapis.value;
@@ -5822,6 +6071,7 @@
                 const getTabTitle = () => {
                     switch (activeTab.value) {
                         case 'dashboard': return '仪表盘系统';
+                        case 'overview': return '配置总览';
                         case 'platforms': return '平台配置管理';
                         case 'keys': return '密钥集中管理';
                         case 'rapis': return '目标模型映射';
@@ -5836,6 +6086,7 @@
                 const getTabSubtitle = () => {
                     switch (activeTab.value) {
                         case 'dashboard': return '实时代理吞吐、模型响应健康度及统计报表';
+                        case 'overview': return '平台、密钥、模型一次性展示：按名称字典升序，同类项归并';
                         case 'platforms': return '管理外部 API 服务商，缓存 Token 及动态口令';
                         case 'keys': return '跨平台集中管理 API Key：轮换、资费、有效期与失败状态';
                         case 'rapis': return '设置模型端点、Key 能力白名单与直测验证';
@@ -6174,6 +6425,7 @@
                         const list = await r.json();
                         // 先渲染列表，密钥详情并行补齐（同 loadLapis 的原因）。
                         platforms.value = list;
+                        seedEditedBaseline('platform', list);
                         await Promise.all(list.map(async (p) => {
                             try {
                                 const kr = await fetch(`/api/platforms/${p.id}/keys`);
@@ -6220,6 +6472,7 @@
                 const openKeyModal = (k, presetPlatformId = 0) => {
                     keyModal.item = k || null;
                     if (k) {
+                        markEdited('key', k.id);
                         keyModal.platformName = k.platform_name || ('平台-' + k.platform_id);
                         keyModal.form = {
                             platform_id: String(k.platform_id),
@@ -6389,6 +6642,7 @@
                         const r = await fetch('/api/rapis');
                         if (r.ok) {
                             rapis.value = await r.json();
+                            seedEditedBaseline('rapi', rapis.value);
                         }
                     } catch (e) {}
                 };
@@ -6710,7 +6964,10 @@
                 const loadKeys = async () => {
                     try {
                         const r = await fetch('/api/keys');
-                        if (r.ok) keysList.value = await r.json();
+                        if (r.ok) {
+                            keysList.value = await r.json();
+                            seedEditedBaseline('key', keysList.value);
+                        }
                     } catch (e) {}
                 };
                 const filteredKeys = computed(() => {
@@ -6777,6 +7034,7 @@
                     loadKeyModelBlocks();
                     loadKeys();
                     if (activeTab.value === 'dashboard') { fetchSyncCenter(); loadInsights(); loadAnalytics(); loadMetrics(); }
+                    if (activeTab.value === 'overview') { loadPlatforms(); loadKeys(); loadRapis(); }
                     if (activeTab.value === 'platforms') { loadPlatforms(); loadRapis(); }
                     if (activeTab.value === 'clients') { loadClientUsage(); }
                     if (activeTab.value === 'keys') { loadPlatforms(); loadRapis(); }
@@ -6935,6 +7193,7 @@
                 const openPlatformModal = (item) => {
                     platformModal.item = item;
                     if (item) {
+                        markEdited('platform', item.id);
                         platformModal.form = {
                             id: item.id,
                             name: item.name,
@@ -7427,6 +7686,7 @@
                 const openRapiModal = (item, presetPlatformId = 0) => {
                     rapiModal.item = item;
                     if (item) {
+                        markEdited('rapi', item.id);
                         rapiModal.form = { ...item };
                         try {
                             rapiModal.headers = item.custom_headers && item.custom_headers !== ''
@@ -7457,13 +7717,20 @@
                     if (!p || !p.id) return;
                     addChain.platformId = p.id;
                     addChain.active = true;   // savePlatform 关闭弹窗时会复位，这里重新置位
+                    // 新平台刚建好，列表还没刷新完：先等平台列表落地，
+                    // 否则密钥弹窗的「所属平台」下拉里选不到刚建的平台。
+                    await loadPlatforms();
                     openKeyModal(null, p.id);
                 };
                 const chainNextKey = async () => {
                     const k = await saveKeyModal();
                     if (!k || !k.id) return;
                     addChain.keyId = k.id;
-                    const p = platforms.value.find(x => String(x.id) === String(addChain.platformId));
+                    let p = platforms.value.find(x => String(x.id) === String(addChain.platformId));
+                    if (!p) {
+                        await loadPlatforms();
+                        p = platforms.value.find(x => String(x.id) === String(addChain.platformId));
+                    }
                     endAddChain();
                     if (p) quickDiscoverAndTest(p, k.id);
                     else showToast('错误', '未找到刚创建的平台', 'error');
@@ -8981,6 +9248,7 @@
                     
                     // Search/Filter v-models
                     platformSearchQuery,
+                    overviewSearchQuery,
                     rapiSearchQuery,
                     lapiSearchQuery,
                     lapiRouteSearch,
@@ -8991,6 +9259,8 @@
 
                     // Computes
                     filteredPlatforms, sortedPlatforms,
+                    overviewPlatforms, overviewKeys, overviewModels,
+                    isNewItem, markEdited,
                     filteredRapis, sortedRapis,
                     filteredLapis, sortedLapis,
                     filteredLogs,
