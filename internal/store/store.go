@@ -113,6 +113,25 @@ func RAPIAvailabilityStoreOf(s Store) (RAPIAvailabilityStore, bool) {
 	return av, ok
 }
 
+// RAPINamingStore 是“编辑前命名行”的轻量读接缝。
+//
+// 保存模型（PUT /api/rapis）时，handler 要判断两件事：回传的 alias 是不是
+// 编辑前属性派生出来的名字（派生名要跟新属性重算，自定义名保留）；这次
+// 编辑有没有改动命名属性（改了就把承载它的自动生成接口同步刷新）。这两件
+// 事只需要 alias/model/notes/vendor/series/version/suffix 这几列 —— 通用
+// GetRAPIByID 会顺带拉平台、Key 与绑定表（中心模式下每多一次读约 1 秒）。
+// 与 ChainNodeStore 同一取向：可选接口 + StoreOf，不进主接口；未实现的
+// Store 由调用方退回 GetRAPIByID。未找到返回 (nil, nil)。
+type RAPINamingStore interface {
+	GetRAPINaming(id int64) (*models.RAPI, error)
+}
+
+// RAPINamingStoreOf 从 Store 接缝解析命名行轻量读实现；未实现返回 false。
+func RAPINamingStoreOf(s Store) (RAPINamingStore, bool) {
+	ns, ok := s.(RAPINamingStore)
+	return ns, ok
+}
+
 // *db.DB 满足接口（本地实现零包装、零行为变化）。
 var _ Store = (*db.DB)(nil)
 

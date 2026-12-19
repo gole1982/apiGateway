@@ -1001,10 +1001,27 @@ func createWebHandler() http.Handler {
 				return
 			}
 			trimRAPINaming(&rapi)
+			// 编辑前的命名行（轻量读）：判断回传的 alias 是不是旧属性派生名、
+			// 这次编辑有没有改动命名属性。读不到就按无前值处理。
+			var prevNaming *models.RAPI
+			if ns, ok := store.RAPINamingStoreOf(store.A()); ok {
+				if prev, err := ns.GetRAPINaming(rapi.ID); err == nil {
+					prevNaming = prev
+				}
+			} else if prev, err := store.A().GetRAPIByID(rapi.ID); err == nil && prev != nil {
+				prevNaming = &models.RAPI{Alias: prev.Alias, Model: prev.Model, Notes: prev.Notes,
+					Vendor: prev.Vendor, Series: prev.Series, Version: prev.Version, Suffix: prev.Suffix}
+			}
 			// Alias 规则同 POST：显式填写优先，留空才自动生成。
 			rapi.Alias = strings.ToLower(strings.TrimSpace(rapi.Alias))
 			if rapi.Alias == "" {
 				rapi.Alias = deriveRAPIAlias(&rapi)
+			} else if isDerivedRAPIAlias(prevNaming, rapi.Alias) {
+				// 回传的是编辑前的派生名（不是用户手工起的自定义名）：属性改了
+				// 就按新属性重算；属性没改算出来与原值相同，等于原样保留。
+				if derived := deriveRAPIAlias(&rapi); derived != "" {
+					rapi.Alias = derived
+				}
 			}
 			if rapi.Alias == "" {
 				writeJSONError(w, 400, fmt.Errorf("请填写名称，或至少填写厂商/系列/版本/后缀、模型备注或上游模型名之一"))
@@ -1033,6 +1050,12 @@ func createWebHandler() http.Handler {
 			} else if prev, err := store.A().GetRAPIByID(rapi.ID); err == nil && prev != nil {
 				wasUnavailable = prev.Enabled && !prev.Available
 			}
+			// 命名属性这次改没改：改了才需要把承载它的自动生成接口同步到新属性
+			// （不改的话同属性其他模型的一次普通保存不该重命名共用接口）。
+			namingChanged := prevNaming != nil && (prevNaming.Vendor != rapi.Vendor ||
+				prevNaming.Series != rapi.Series || prevNaming.Version != rapi.Version ||
+				prevNaming.Suffix != rapi.Suffix || prevNaming.Notes != rapi.Notes ||
+				prevNaming.Model != rapi.Model)
 			// 一次编辑包含多次写（UpdateRAPI + 自动映射的 SetLAPIRAPIOrder 等），
 			// 包进 saveScope 让写后拉回只跑一次。
 			endScope := beginSaveScope()
@@ -1042,7 +1065,11 @@ func createWebHandler() http.Handler {
 				return
 			}
 			// 身份字段可能刚被改过：按新四段重新挂接口，旧接口该摘的摘。
-			syncRAPILAPIMapping(&rapi)
+			targetLAPI := syncRAPILAPIMapping(&rapi)
+			// 属性变了，自动生成接口的别名/备注/身份字段跟着刷新。
+			if namingChanged {
+				refreshAutoLAPIFromEditedRAPI(targetLAPI, &rapi)
+			}
 			endScope()
 			if wasUnavailable {
 				// 重探测放后台：上游探测（多格式 × 多候选 URL，超时可达数十秒）
@@ -1061,17 +1088,17 @@ func createWebHandler() http.Handler {
 			w.Write([]byte(`{"success":true}`))
 
 		case http.MethodDelete:
-		id := r.URL.Query().Get("id")
-		force := r.URL.Query().Get("force") == "true"
-		// sync=true is used by the discovery wizard when a previously
-		// auto-discovered model is no longer returned by the platform. It
-		// bypasses the enabled/available guard (the model may still be
-		// "effective") and always cascades (removes LAPI refs + metrics).
-		sync := r.URL.Query().Get("sync") == "true"
-		// confirm=true is sent by the console after the user explicitly
-		// confirms deletion of an enabled+available manual model: skip the
-		// enabled/available guard and delete immediately.
-		confirm := r.URL.Query().Get("confirm") == "true"
+			id := r.URL.Query().Get("id")
+			force := r.URL.Query().Get("force") == "true"
+			// sync=true is used by the discovery wizard when a previously
+			// auto-discovered model is no longer returned by the platform. It
+			// bypasses the enabled/available guard (the model may still be
+			// "effective") and always cascades (removes LAPI refs + metrics).
+			sync := r.URL.Query().Get("sync") == "true"
+			// confirm=true is sent by the console after the user explicitly
+			// confirms deletion of an enabled+available manual model: skip the
+			// enabled/available guard and delete immediately.
+			confirm := r.URL.Query().Get("confirm") == "true"
 			// 非法 id 答 400 而不是拿着 id=0 去查库再答 404 —— "不存在"
 			// 会误导调用方以为 id 合法只是没这条记录。
 			rapiID, ok := parseID(id)
@@ -3404,20 +3431,106 @@ func deriveRAPIAlias(rapi *models.RAPI) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
+// isDerivedRAPIAlias 报告 alias 是否只是旧模型的派生显示名：等于旧属性算出的
+// 名字、旧上游模型名或旧备注（统一小写）三者之一。这类名字不是用户手工起的
+// 自定义名，属性修改后应当跟着重算；其它名字（自定义名）原样保留。
+// 口径与面板的 rapiDisplayName 一致（“自动生成的 alias 不算自定义名”）。
+func isDerivedRAPIAlias(prev *models.RAPI, alias string) bool {
+	if prev == nil {
+		return false
+	}
+	a := strings.ToLower(strings.TrimSpace(alias))
+	if a == "" {
+		return false
+	}
+	computed := strings.ToLower(strings.TrimSpace(models.ComputeModelName(
+		prev.Vendor, prev.Series, prev.Version, prev.Suffix, prev.Notes, prev.Model)))
+	if computed != "" && a == computed {
+		return true
+	}
+	if m := strings.ToLower(strings.TrimSpace(prev.Model)); m != "" && a == m {
+		return true
+	}
+	if n := strings.ToLower(strings.TrimSpace(prev.Notes)); n != "" && a == n {
+		return true
+	}
+	return false
+}
+
 // syncRAPILAPIMapping 重建模型与接口的挂载关系：按四段身份（vendor /
 // series / version / suffix）找到目标接口，没有就新建一个，再把这个模型
-// 从其余接口里摘掉。
+// 从其余接口里摘掉。返回最终挂载的接口 ID（0 = 身份不完整，没挂接口）。
 //
 // 两个时间节点都会调它：
 //   - 模型新增（单条 POST 与批量导入）后
 //   - 模型属性编辑（PUT）后 —— 身份变了就要换接口，旧接口该摘的摘、
 //     该删的删，否则同一个模型会同时挂在两个接口上，路由链互相污染。
-func syncRAPILAPIMapping(rapi *models.RAPI) {
+//     （PUT 还会用返回的目标 ID 调 refreshAutoLAPIFromEditedRAPI 刷新接口名。）
+func syncRAPILAPIMapping(rapi *models.RAPI) int64 {
 	if rapi == nil || rapi.ID == 0 {
-		return
+		return 0
 	}
 	target := ensureRAPILAPI(rapi)
 	detachRAPIFromOtherLAPIs(rapi.ID, target)
+	return target
+}
+
+// refreshAutoLAPIFromEditedRAPI 模型属性编辑后，把承载它的自动生成接口同步到
+// 新属性口径：接口别名、备注与四段身份字段跟着模型的属性重算。
+//
+// 自动生成接口的名字由模型属性派生（models.ComputeModelName），之前只在新建时写一次：
+// 后来把模型厂商从空改成 OpenAI（模型名变成 OpenAI/gpt-6.3-astra）时，接口名
+// 还停在 gpt-6.3-astra、厂商还是空 —— “改属性不联动接口”就是这个 bug。
+//
+// 只刷新 source=auto 的接口；自定义接口的名字与调用链归用户手工维护，不动。
+// 新别名已被其它接口占用（alias 唯一）时整体不刷，保留旧值并记警告。
+func refreshAutoLAPIFromEditedRAPI(lapiID int64, rapi *models.RAPI) {
+	if lapiID == 0 || rapi == nil {
+		return
+	}
+	lapi, err := store.A().GetLAPIByID(lapiID)
+	if err != nil || lapi == nil {
+		return
+	}
+	// 存量老行的 source 可能为空：按四段身份推断（有身份 = 自动生成），
+	// 与 resolveLAPISource 的口径一致。
+	if !isAutoGeneratedLAPI(lapi) {
+		return
+	}
+	display := models.ComputeModelName(rapi.Vendor, rapi.Series, rapi.Version, rapi.Suffix, rapi.Notes, rapi.Model)
+	newAlias := strings.ToLower(strings.TrimSpace(display))
+	if newAlias == "" {
+		return
+	}
+	aliasChanged := newAlias != lapi.Alias
+	if aliasChanged {
+		if other, err := store.A().GetLAPIByAlias(newAlias); err == nil && other != nil && other.ID != lapi.ID {
+			logger.DefaultConsole().Warn("service", "[AUTO-MAP] lapi refresh skipped: new alias taken",
+				"lapi_id", lapi.ID, "old_alias", lapi.Alias, "new_alias", newAlias, "other_lapi_id", other.ID)
+			return
+		}
+	}
+	changed := aliasChanged || lapi.Notes != display || lapi.Vendor != rapi.Vendor ||
+		lapi.Series != rapi.Series || lapi.Version != rapi.Version || lapi.Suffix != rapi.Suffix
+	if !changed {
+		return
+	}
+	if aliasChanged {
+		lapi.Alias = newAlias
+	}
+	lapi.Notes = display
+	lapi.Vendor = rapi.Vendor
+	lapi.Series = rapi.Series
+	lapi.Version = rapi.Version
+	lapi.Suffix = rapi.Suffix
+	if err := store.A().UpdateLAPI(lapi); err != nil {
+		logger.DefaultConsole().Error("service", "[AUTO-MAP] refresh lapi from edited rapi failed",
+			"lapi_id", lapi.ID, "rapi_id", rapi.ID, "error", err.Error())
+		return
+	}
+	logger.DefaultConsole().Info("service", "[AUTO-MAP] auto lapi refreshed from model edit",
+		"lapi_id", lapi.ID, "alias", lapi.Alias, "rapi_id", rapi.ID,
+		"vendor", lapi.Vendor, "series", lapi.Series, "version", lapi.Version, "suffix", lapi.Suffix)
 }
 
 // ensureRAPILAPI 让模型落到某个接口上：身份匹配已有接口就加入其路由链，
@@ -3635,6 +3748,19 @@ func detachRAPIFromOtherAutoLAPIs(rapiID, keepLAPIID int64, autoLAPI map[int64]b
 				"rapi_id", rapiID, "lapi_id", lapiID, "error", err.Error())
 		}
 	}
+}
+
+// isAutoGeneratedLAPI 报告接口是不是自动生成接口（source=auto，或存量旧行
+// 的 source 为空但四段身份非空 —— 与 resolveLAPISource 的口径一致）。
+// 自定义接口的名字与调用链归用户手工维护，自动刷新路径不动它们。
+func isAutoGeneratedLAPI(l *models.LAPI) bool {
+	if l == nil {
+		return false
+	}
+	if l.Source == "auto" {
+		return true
+	}
+	return l.Source == "" && (l.Vendor != "" || l.Series != "" || l.Version != "" || l.Suffix != "")
 }
 
 // createLAPIForIdentity 按模型身份新建接口。同名 alias 已存在时直接复用

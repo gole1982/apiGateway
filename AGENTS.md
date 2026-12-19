@@ -222,6 +222,11 @@ CGO_ENABLED=0 go build -o /tmp/gateway ./cmd/gateway
   新建 alias 走 `ComputeModelName`；若同 alias 接口已存在但没身份，复用并回填身份。
 - **旧接口只在变空时才删**：`detachRAPIFromOtherLAPIs` 把模型从其他接口摘掉，
   仅当该接口路由链已空才 `DeleteLAPI`，仍有别的模型的接口必须保留。
+- **模型属性编辑要联动自动生成接口**：`PUT /api/rapis` 命名属性变了就调
+  `refreshAutoLAPIFromEditedRAPI`，把 `source=auto` 接口的 alias/notes/四段身份
+  按新属性重算（自定义接口不动；新 alias 被占则不抢名字）；回传的 alias 若是
+  编辑前派生名（旧属性名/旧模型名/旧备注，见 `isDerivedRAPIAlias`）也跟新属性重算，
+  只有手工自定义名保留。
 - **`FindLAPIByModelIdentity` 查不到要返回 `(nil, nil)`**：`sql.ErrNoRows` 是正常结果，
   不是错误。曾把它当错误，自动映射全部提前 return，批量导入 6 个模型一个接口都没建。
 
