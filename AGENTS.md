@@ -218,15 +218,15 @@ CGO_ENABLED=0 go build -o /tmp/gateway ./cmd/gateway
   余下按 `-` 切；第一段恒为 series，后面第一个像版本号（`4.1`/`v4.1`/`5`/`20240601`）
   的段作 version，其余并成 suffix；找不到版本段就整段留 series（保守，别把
   `qwen3.5-max` 拆出假版本）。用户手工填过的身份优先，模型名绝不覆盖。
-- **自动挂载按四段身份找已有 LAPI，找到就加入路由链形成故障转移；找不到才新建**。
+- **自动挂载按四段属性找已有 LAPI，找到就追加到该接口调用链的末尾形成故障转移；找不到才新建**。
+  身份 = vendor+series+version+suffix 全部四个属性参与匹配（不区分大小写，空串也算一个值），
+  属性不同就是不同接口（如 `OpenAI/gpt-6.3-astra` 与 `gpt-6.3-astra`）。
   新建 alias 走 `ComputeModelName`；若同 alias 接口已存在但没身份，复用并回填身份。
+  模型属性改后不重命名已有接口，只是重新找对应接口：找到就追加链尾、旧接口摘除。
 - **旧接口只在变空时才删**：`detachRAPIFromOtherLAPIs` 把模型从其他接口摘掉，
   仅当该接口路由链已空才 `DeleteLAPI`，仍有别的模型的接口必须保留。
-- **模型属性编辑要联动自动生成接口**：`PUT /api/rapis` 命名属性变了就调
-  `refreshAutoLAPIFromEditedRAPI`，把 `source=auto` 接口的 alias/notes/四段身份
-  按新属性重算（自定义接口不动；新 alias 被占则不抢名字）；回传的 alias 若是
-  编辑前派生名（旧属性名/旧模型名/旧备注，见 `isDerivedRAPIAlias`）也跟新属性重算，
-  只有手工自定义名保留。
+- **模型回传的 alias 是编辑前派生名时跟随新属性重算**：`isDerivedRAPIAlias` 判定
+  （等于旧属性名、旧上游模型名、旧备注），只有用户手工起的自定义名保留。
 - **`FindLAPIByModelIdentity` 查不到要返回 `(nil, nil)`**：`sql.ErrNoRows` 是正常结果，
   不是错误。曾把它当错误，自动映射全部提前 return，批量导入 6 个模型一个接口都没建。
 

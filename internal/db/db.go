@@ -1893,11 +1893,11 @@ func (db *DB) GetLAPIByAlias(alias string) (*models.LAPI, error) {
 // values. Used for auto-mapping: when a new RAPI is created with matching
 // identity, it is added to this LAPI.
 //
-// 身份 = (series, version, suffix)：系列与版本是定义模型的最小属性，厂商可空、
-// 不参与身份。这样同一系列+版本的模型（不同平台/不同厂商）会落到同一个接口，
-// 形成故障转移链；后缀不同（如 glm-5.3 与 glm-5.3-flash）仍是不同接口。
+// 身份 = (vendor, series, version, suffix)：四个属性全参与匹配，同属性的模型
+// 才归到同一个自动接口（同属性多模型形成故障转移调用链，新挂入的追加到链尾）。
+// 厂商/后缀不同的模型属于不同接口（如 OpenAI/gpt-6.3-astra 与 gpt-6.3-astra）。
 // 比较不区分大小写（GLM 与 glm 是同一个系列）。
-// 多个接口命中时取 id 最小的（最早建立的接口作为归并落点）。
+// 多个接口命中时取 id 最小的（历史重复残留的归并落点）。
 // 系列与版本都为空时返回 nil（没有身份可言）。
 func (db *DB) FindLAPIByModelIdentity(vendor, series, version, suffix string) (*models.LAPI, error) {
 	if strings.TrimSpace(series) == "" && strings.TrimSpace(version) == "" {
@@ -1913,12 +1913,13 @@ func (db *DB) FindLAPIByModelIdentity(vendor, series, version, suffix string) (*
 
 	err := db.conn.QueryRow(`
 		SELECT id, alias, notes, vendor, series, model_name, version, suffix, enabled, COALESCE(source,'') AS source, created_at FROM lapi
-		WHERE COALESCE(series,'') = ? COLLATE NOCASE
+		WHERE COALESCE(vendor,'') = ? COLLATE NOCASE
+		  AND COALESCE(series,'') = ? COLLATE NOCASE
 		  AND COALESCE(version,'') = ? COLLATE NOCASE
 		  AND COALESCE(suffix,'') = ? COLLATE NOCASE
 		ORDER BY id
 		LIMIT 1
-	`, strings.TrimSpace(series), strings.TrimSpace(version), strings.TrimSpace(suffix)).Scan(&u.ID, &u.Alias, &notes, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &sourceNull, &created)
+	`, strings.TrimSpace(vendor), strings.TrimSpace(series), strings.TrimSpace(version), strings.TrimSpace(suffix)).Scan(&u.ID, &u.Alias, &notes, &vendorNull, &seriesNull, &nameNull, &versionNull, &suffixNull, &enabled, &sourceNull, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		// 「没匹配到」是正常结果，不是错误：调用方（auto-map）要靠 nil 判断
 		// 该新建接口还是复用。返回 ErrNoRows 会让它把每次未命中都当成故障。
