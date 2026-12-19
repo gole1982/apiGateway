@@ -894,55 +894,32 @@
         .plat-toggle.on  .plat-toggle-dot { background: var(--color-success); }
         .plat-toggle.off .plat-toggle-dot { background: var(--text-muted); }
         .plat-toggle.invalid .plat-toggle-dot { background: var(--color-danger); }
-        .plat-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            border-radius: 6px;
-            padding: 5px 12px;
-            font-size: 0.78rem;
-            font-weight: 600;
-            font-family: var(--font-mono);
-            cursor: pointer;
-            transition: background 0.15s;
-            flex: 1;
-            justify-content: center;
-        }
-        .plat-badge-key {
-            background: rgba(168, 85, 247, 0.10);
-            color: var(--color-secondary);
-            border: 1px solid rgba(168, 85, 247, 0.20);
-        }
-        .plat-badge-key:hover { background: rgba(168, 85, 247, 0.20); }
-        .plat-badge-model {
-            background: rgba(56, 189, 248, 0.10);
-            color: var(--color-primary);
-            border: 1px solid rgba(56, 189, 248, 0.20);
-        }
-        .plat-badge-model:hover { background: rgba(56, 189, 248, 0.20); }
-        /* 配置总览：弹窗内操作按钮的警示样式 */
+        /* 弹窗内操作按钮的警示样式 */
         .ov-btn-danger {
             background: rgba(239, 68, 68, 0.12);
             color: var(--color-danger);
             border: 1px solid rgba(239, 68, 68, 0.3);
         }
-        /* 配置总览：新增未编辑项的 new 标记 */
-        .ov-new {
+        /* API 管理：启用但未配置模型的平台置顶并标感叹号 */
+        .plat-warn-badge {
             display: inline-flex;
             align-items: center;
-            margin: 0 6px 0 4px;
-            padding: 0 5px;
-            border-radius: 4px;
-            font-size: 0.64rem;
+            justify-content: center;
+            width: 16px;
+            height: 16px;
+            margin-left: 6px;
+            border-radius: 50%;
+            font-size: 0.72rem;
             font-weight: 800;
-            letter-spacing: 0.4px;
-            text-transform: uppercase;
             font-family: var(--font-mono);
-            color: #052e16;
-            background: #4ade80;
-            border: 1px solid rgba(74, 222, 128, 0.6);
+            color: #1f1300;
+            background: var(--color-warning, #f59e0b);
+            border: 1px solid rgba(245, 158, 11, 0.6);
             vertical-align: middle;
-            white-space: nowrap;
+        }
+        .plat-count {
+            font-family: var(--font-mono);
+            color: var(--text-secondary);
         }
         .plat-fmt-icons {
             display: inline-flex;
@@ -2223,30 +2200,10 @@
                         </button>
                         <ul v-show="localNavOpen" class="nav-sub">
                             <li>
-                                <button :class="{ active: activeTab === 'overview' }" @click="setTab('overview')">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-                                    配置总览
-                                </button>
-                            </li>
-                            <li>
                                 <button :class="{ active: activeTab === 'platforms' }" @click="setTab('platforms')">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 10h16M4 14h16M4 18h16M4 6h16"/></svg>
-                                    平台管理
+                                    API管理
                                     <span v-if="unreadCounts.platforms" class="nav-badge">{{ unreadCounts.platforms }}</span>
-                                </button>
-                            </li>
-                            <li>
-                                <button :class="{ active: activeTab === 'keys' }" @click="setTab('keys')">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="M21 2l-9.6 9.6"/><path d="M15.5 7.5l3 3L22 7l-3-3"/></svg>
-                                    密钥管理
-                                    <span v-if="unreadCounts.keys" class="nav-badge">{{ unreadCounts.keys }}</span>
-                                </button>
-                            </li>
-                            <li>
-                                <button :class="{ active: activeTab === 'rapis' }" @click="setTab('rapis')">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
-                                    模型管理
-                                    <span v-if="unreadCounts.models" class="nav-badge">{{ unreadCounts.models }}</span>
                                 </button>
                             </li>
                             <li>
@@ -2427,146 +2384,6 @@
 
             </div>
 
-            <!-- 1b. OVERVIEW tab — 平台 / 密钥 / 模型 一屏总览 -->
-            <div v-if="activeTab === 'overview'" class="tab-pane">
-                <div class="toolbar">
-                    <div class="search-container toolbar__search">
-                        <svg class="search-icon-svg" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-                        <input type="text" class="form-control" placeholder="模糊过滤平台、密钥或模型..." v-model="overviewSearchQuery">
-                    </div>
-                    <button class="btn btn-primary btn-add toolbar__end" @click="startAddChain" title="从零配置：平台 → 密钥 → 模型">＋ 新增</button>
-                </div>
-                <p style="font-size:0.78rem;color:var(--text-muted);margin:-6px 0 14px;">
-                    平台、密钥、模型一次性展示：按字典升序排列，同类项归并显示。点击任意一行打开编辑弹窗，编辑、启停、探测、测试都在弹窗内完成。
-                </p>
-
-                <!-- 平台 -->
-                <div class="glass-card" style="padding:16px 18px;margin-bottom:14px;">
-                    <div class="card-header-row" style="margin-bottom:10px;">
-                        <span class="card-title">平台 <span class="u-muted-sm" style="font-weight:400;">×{{ overviewPlatforms.length }}</span></span>
-                        <span class="u-muted-md">按名称字典升序</span>
-                    </div>
-                    <div v-if="overviewPlatforms.length === 0" style="font-size:0.82rem;color:var(--text-muted);">暂无平台</div>
-                    <div v-else class="table-responsive">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>平台</th>
-                                    <th>协议</th>
-                                    <th>密钥数</th>
-                                    <th>模型数</th>
-                                    <th>状态</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <tr v-for="p in overviewPlatforms" :key="'ovp-'+p.id" class="u-pointer" @click="openPlatformModal(p)">
-                                    <td style="max-width:320px;">
-                                        <span style="font-weight:600;color:var(--color-primary);">{{ p.name }}</span>
-                                        <span v-if="isNewItem('platform', p.id)" class="ov-new" title="新增后尚未编辑">new</span>
-                                        <div v-if="p.base_url" style="font-size:0.74rem;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" :title="p.base_url">{{ p.base_url }}</div>
-                                    </td>
-                                    <td>
-                                        <span v-if="p._platformFormats && p._platformFormats.length" class="plat-fmt-icons" :title="p._platformFormats.map(fmtLabel).join('、')">
-                                            <span v-for="f in p._platformFormats" :key="f" class="plat-fmt-icon" :class="'fmt-' + f" :title="fmtLabel(f)">{{ fmtGlyph(f) }}</span>
-                                        </span>
-                                        <span v-else class="u-muted-lg">—</span>
-                                    </td>
-                                    <td style="font-family:var(--font-mono);">{{ (p._keys && p._keys.length) || 0 }}</td>
-                                    <td style="font-family:var(--font-mono);">{{ getPlatformRapiCount(p.id) }}</td>
-                                    <td>
-                                        <span :class="['plat-toggle', p.enabled ? (p.available ? 'on' : 'invalid') : 'off']" class="u-noevents">
-                                            <span class="plat-toggle-dot"></span>
-                                            {{ p.enabled ? (p.available ? '生效' : '失效') : '禁用' }}
-                                        </span>
-                                    </td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-
-                <!-- 密钥（按平台归并） -->
-                <div class="glass-card" style="padding:16px 18px;margin-bottom:14px;">
-                    <div class="card-header-row" style="margin-bottom:10px;">
-                        <span class="card-title">密钥 <span class="u-muted-sm" style="font-weight:400;">×{{ overviewKeys.length }}</span></span>
-                        <span class="u-muted-md">按平台归并，平台内按标签字典升序</span>
-                    </div>
-                    <div v-if="overviewKeys.length === 0" style="font-size:0.82rem;color:var(--text-muted);">暂无密钥</div>
-                    <div v-else class="table-responsive">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>平台</th>
-                                    <th>#</th>
-                                    <th>密钥</th>
-                                    <th>资费</th>
-                                    <th>状态</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <tr v-for="k in overviewKeys" :key="'ovk-'+k.id" class="u-pointer" @click="openKeyModal(k)">
-                                    <td class="u-nowrap">
-                                        <span class="platform-type type-static" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;">{{ k.platform_name || getPlatformName(k.platform_id) }}</span>
-                                    </td>
-                                    <td style="font-family:var(--font-mono);color:var(--color-secondary);font-weight:700;">{{ k.key_index }}</td>
-                                    <td style="max-width:260px;">
-                                        <span v-if="isNewItem('key', k.id)" class="ov-new" title="新增后尚未编辑">new</span>
-                                        <span style="font-family:var(--font-mono);color:var(--text-muted);">{{ maskToken(k.token) }}</span>
-                                        <span v-if="k.label" style="margin-left:8px;font-size:0.78rem;color:var(--text-secondary);">{{ k.label }}</span>
-                                    </td>
-                                    <td>
-                                        <span v-if="k.is_free" style="font-size:0.7rem;padding:1px 8px;border-radius:12px;font-weight:600;background:rgba(168,85,247,0.1);color:var(--color-primary,#a855f7);border:1px solid rgba(168,85,247,0.3);">免费</span>
-                                        <span v-else style="font-size:0.7rem;padding:1px 8px;border-radius:12px;font-weight:600;background:rgba(100,116,139,0.1);color:var(--text-secondary);border:1px solid rgba(100,116,139,0.25);">付费</span>
-                                    </td>
-                                    <td class="u-nowrap">
-                                        <span :style="keyBadgeStyle(k)" :title="keyCooldownTitle(k)" style="font-size:0.74rem;">{{ keyHealthLabel(k) }}</span>
-                                    </td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-
-                <!-- 模型（按平台归并） -->
-                <div class="glass-card" style="padding:16px 18px;margin-bottom:14px;">
-                    <div class="card-header-row" style="margin-bottom:10px;">
-                        <span class="card-title">模型 <span class="u-muted-sm" style="font-weight:400;">×{{ overviewModels.length }}</span></span>
-                        <span class="u-muted-md">按平台归并，平台内按显示名字典升序</span>
-                    </div>
-                    <div v-if="overviewModels.length === 0" style="font-size:0.82rem;color:var(--text-muted);">暂无模型</div>
-                    <div v-else class="table-responsive">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>平台</th>
-                                    <th>模型</th>
-                                    <th>上游模型名</th>
-                                    <th>状态</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <tr v-for="r in overviewModels" :key="'ovr-'+r.id" class="u-pointer" @click="openRapiModal(r)">
-                                    <td class="u-nowrap">
-                                        <span class="platform-type type-static" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;">{{ getPlatformName(r.platform_id) }}</span>
-                                    </td>
-                                    <td style="max-width:280px;">
-                                        <span v-if="isNewItem('rapi', r.id)" class="ov-new" title="新增后尚未编辑">new</span>
-                                        <span style="font-family:var(--font-mono);font-weight:600;color:var(--color-primary);">{{ rapiDisplayName(r) }}</span>
-                                    </td>
-                                    <td style="font-family:var(--font-mono);color:var(--text-muted);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" :title="r.model">{{ r.model || '—' }}</td>
-                                    <td>
-                                        <span :class="['plat-toggle', r.enabled ? (r.available ? 'on' : 'invalid') : 'off']" class="u-noevents">
-                                            <span class="plat-toggle-dot"></span>
-                                            {{ r.enabled ? (r.available ? '生效' : '失效') : '禁用' }}
-                                        </span>
-                                    </td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-
             <!-- 2. PLATFORMS tab -->
             <div v-if="activeTab === 'platforms'" class="tab-pane">
                 <!-- 平台详情页：完整信息 + 关联实体 + 操作按钮（修改/删除需先点"修改"） -->
@@ -2581,15 +2398,6 @@
                         <span v-if="!platformDetail.available && platformDetail.unavailable_reason"
                               style="font-size:0.76rem;color:var(--color-danger);">{{ platformDetail.unavailable_reason }}</span>
                         <div class="u-flex-gap8 toolbar__end">
-                            <button v-if="platformDetail.enabled && !platformDetail.available"
-                                    class="btn btn-sm" :disabled="platformDetail._restoring" @click="restorePlatform(platformDetail)"
-                                    style="background:rgba(239,68,68,0.12);color:var(--color-danger);border:1px solid rgba(239,68,68,0.3);">重试</button>
-                            <button class="plat-toggle" :class="platformDetail.enabled ? 'on' : 'off'" @click="togglePlatform(platformDetail)">
-                                <span class="plat-toggle-dot"></span>
-                                {{ platformDetail.enabled ? '生效' : '禁用' }}
-                            </button>
-                            <button class="btn btn-secondary btn-sm" @click="fetchPlatformModels(platformDetail)" title="拉取该平台的上游模型列表并导入">发现模型</button>
-                            <button class="btn btn-primary btn-sm" @click="quickDiscoverAndTest(platformDetail, null)" title="只查上游模型目录（不发真实请求），选好模型后直接带到 Playground">探测并测试</button>
                             <button class="btn btn-primary btn-sm" @click="openPlatformModal(platformDetail)">修改</button>
                         </div>
                     </div>
@@ -2614,7 +2422,7 @@
                         <div class="glass-card" style="padding:18px;">
                             <div class="card-header-row u-mb12">
                                 <span class="card-title">密钥（{{ (platformDetail._keys || []).length }}）</span>
-                                <button class="btn btn-secondary btn-sm" @click="openKeysTab(platformDetail)">全部管理 ›</button>
+                                <button class="btn btn-secondary btn-sm" @click="openKeyModal(null, platformDetail.id)">＋ 添加密钥</button>
                             </div>
                             <div v-if="!(platformDetail._keys && platformDetail._keys.length)" style="color:var(--text-muted);font-size:0.84rem;">该平台暂无密钥</div>
                             <div v-else style="display:flex;flex-direction:column;gap:6px;">
@@ -2632,9 +2440,12 @@
                         <div class="glass-card" style="padding:18px;">
                             <div class="card-header-row u-mb12">
                                 <span class="card-title">模型（{{ getPlatformRapiCount(platformDetail.id) }}）</span>
-                                <button class="btn btn-secondary btn-sm" @click="openPlatformModelsTab(platformDetail)">全部查看 ›</button>
+                                <div class="u-flex-gap8">
+                                    <button class="btn btn-secondary btn-sm" @click="fetchPlatformModels(platformDetail)" title="拉取该平台的上游模型列表并导入">发现模型</button>
+                                    <button class="btn btn-secondary btn-sm" @click="openRapiModal(null, platformDetail.id)">＋ 添加模型</button>
+                                </div>
                             </div>
-                            <div v-if="rapis.filter(r => r.platform_id === platformDetail.id).length === 0" style="color:var(--text-muted);font-size:0.84rem;">该平台暂无模型，可点击上方"发现模型"导入</div>
+                            <div v-if="rapis.filter(r => r.platform_id === platformDetail.id).length === 0" style="color:var(--text-muted);font-size:0.84rem;">该平台暂无模型，可点击上方「发现模型」导入或「添加模型」手工添加</div>
                             <div v-else style="display:flex;flex-direction:column;gap:6px;max-height:300px;overflow-y:auto;">
                                 <div v-for="r in rapis.filter(r => r.platform_id === platformDetail.id)" :key="'dr-'+r.id"
                                      style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.84rem;padding:5px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.05);"
@@ -2664,8 +2475,8 @@
                             <tr>
                                 <th>平台</th>
                                 <th title="平台级协议支持：O=OpenAI Chat / R=OpenAI Responses / A=Anthropic / G=Gemini">协议</th>
-                                <th title="该平台下的 API Key 数量及异常：🔴永久失效 🟡冷却中；点击查看密钥列表">密钥</th>
-                                <th title="从该平台发现并导入的上游模型数；点击查看模型列表">模型</th>
+                                <th title="该平台下的 API Key 数量及异常：🔴永久失效 🟡冷却中">密钥</th>
+                                <th title="从该平台发现并导入的上游模型数">模型</th>
                                 <th>状态</th>
                             </tr>
                         </thead>
@@ -2675,6 +2486,7 @@
                                 @click="openDetail('platform', plat.id)">
                                 <td style="max-width:300px;">
                                     <span style="font-weight:600;color:var(--color-primary);">{{ plat.name }}</span>
+                                    <span v-if="platNoModel(plat)" class="plat-warn-badge" title="已启用但尚未配置模型">!</span>
                                     <div v-if="plat.base_url"
                                          style="font-size:0.74rem;color:var(--text-muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
                                          :title="plat.base_url">
@@ -2692,23 +2504,13 @@
                                     </span>
                                     <span v-else class="u-muted-lg">—</span>
                                 </td>
-                                <td @click.stop>
-                                    <!-- 密钥数 → 跳转独立的密钥管理页（按该平台过滤） -->
-                                    <button class="plat-badge plat-badge-key"
-                                            @click="openKeysTab(plat)">
-                                        <svg style="width:12px;height:12px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="4"/><path d="M12 15h8M16 11v8"/></svg>
-                                        {{ (plat._keys && plat._keys.length) || 0 }}
-                                        <span v-if="platKeyAlerts(plat).perm > 0" style="color:var(--color-danger);font-size:0.68rem;font-weight:700;" title="该平台有永久失效 Key，需处理">🔴{{ platKeyAlerts(plat).perm }}</span>
-                                        <span v-else-if="platKeyAlerts(plat).cool > 0" style="color:var(--color-warning);font-size:0.68rem;font-weight:700;" title="该平台有冷却中的 Key">🟡{{ platKeyAlerts(plat).cool }}</span>
-                                    </button>
+                                <td>
+                                    <span class="plat-count">{{ (plat._keys && plat._keys.length) || 0 }}</span>
+                                    <span v-if="platKeyAlerts(plat).perm > 0" style="color:var(--color-danger);font-size:0.7rem;font-weight:700;margin-left:4px;" title="该平台有永久失效 Key，需处理">🔴{{ platKeyAlerts(plat).perm }}</span>
+                                    <span v-else-if="platKeyAlerts(plat).cool > 0" style="color:var(--color-warning);font-size:0.7rem;font-weight:700;margin-left:4px;" title="该平台有冷却中的 Key">🟡{{ platKeyAlerts(plat).cool }}</span>
                                 </td>
-                                <td @click.stop>
-                                    <!-- 模型数 → 跳转模型管理页（按该平台过滤） -->
-                                    <button class="plat-badge plat-badge-model"
-                                            @click="openPlatformModelsTab(plat)">
-                                        <svg style="width:12px;height:12px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-                                        {{ getPlatformRapiCount(plat.id) }}
-                                    </button>
+                                <td>
+                                    <span class="plat-count">{{ getPlatformRapiCount(plat.id) }}</span>
                                 </td>
                                 <td>
                                     <span :class="['plat-toggle', plat.enabled ? (plat.available ? 'on' : 'invalid') : 'off']" class="u-noevents">
@@ -2719,374 +2521,6 @@
                             </tr>
                             <tr v-if="sortedPlatforms.length === 0">
                                 <td colspan="5" style="text-align:center;color:var(--text-muted);padding:32px;">暂无平台</td>
-                            </tr>
-                        </tbody>
-                    </table>
-                </div>
-                </template>
-            </div>
-
-            <!-- 2b. KEYS tab — independent key management (table layout, consistent with rapis/lapis) -->
-            <div v-if="activeTab === 'keys'" class="tab-pane">
-                <!-- 密钥详情页 -->
-                <template v-if="detail.type === 'key' && keyDetail">
-                    <div class="toolbar">
-                        <button class="btn btn-secondary btn-sm" @click="closeDetail">← 返回列表</button>
-                        <span class="toolbar__title">{{ keyDetail.label || ('Key #' + keyDetail.key_index) }}</span>
-                        <span class="platform-type type-static u-pointer" @click="openDetail('platform', keyDetail.platform_id)" title="查看平台详情">{{ keyDetail.platform_name || ('平台-'+keyDetail.platform_id) }} ›</span>
-                        <span :style="keyBadgeStyle(keyDetail)" :title="keyCooldownTitle(keyDetail)">{{ keyHealthLabel(keyDetail) }}</span>
-                        <span v-if="keyDetail.cooling" style="font-size:0.76rem;color:var(--color-warning);" :title="keyCooldownTitle(keyDetail)">{{ keyCooldownRemaining(keyDetail) }}</span>
-                        <div class="u-flex-gap8 toolbar__end">
-                            <button class="plat-toggle" :class="keyDetail.enabled ? 'on' : 'off'" @click="toggleKeyFlat(keyDetail)">
-                                <span class="plat-toggle-dot"></span>
-                                {{ keyDetail.enabled ? '生效' : '禁用' }}
-                            </button>
-                            <button v-if="keyDetail.failure_type === 2" class="btn btn-secondary btn-sm" @click="probeKeyFlat(keyDetail)" title="重置失败状态（会发探测请求验证 key 是否恢复）">重置状态</button>
-                            <button class="btn btn-secondary btn-sm" @click="discoverKeyModels(keyDetail)" title="为该 Key 所属平台发现并导入上游模型">发现模型</button>
-                            <button class="btn btn-secondary btn-sm btn-icon" @click="copyKeyToken(keyDetail)" title="复制密钥">
-                                <svg style="width:13px;height:13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                            </button>
-                            <button class="btn btn-primary btn-sm" @click="openKeyModal(keyDetail)">修改</button>
-                        </div>
-                    </div>
-
-                    <div class="glass-card" style="padding:18px;margin-bottom:16px;">
-                        <div class="card-header-row u-mb12"><span class="card-title">基本信息</span></div>
-                        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px 28px;font-size:0.85rem;">
-                            <div><div class="u-muted-sm u-mb3">备注标签</div>
-                                <div class="u-primary">{{ keyDetail.label || '—' }}</div></div>
-                            <div><div class="u-muted-sm u-mb3">Token</div>
-                                <div class="key-token-display" style="display:inline-block;" :title="keyDetail.token">{{ maskToken(keyDetail.token) }}</div></div>
-                            <div><div class="u-muted-sm u-mb3">平台内轮换顺序</div>
-                                <div style="font-family:var(--font-mono);color:var(--text-primary);">#{{ keyDetail.key_index }}</div></div>
-                            <div><div class="u-muted-sm u-mb3">资费</div>
-                                <div class="u-primary">{{ keyDetail.is_free ? '免费' : '付费' }}</div></div>
-                            <div><div class="u-muted-sm u-mb3">有效期</div>
-                                <div class="u-primary">
-                                    <span v-if="keyDetail.expires_at">{{ formatKeyExpiry(keyDetail.expires_at) }}{{ isKeyExpired(keyDetail) ? '（已过期）' : '' }}</span>
-                                    <span v-else>永久</span>
-                                </div></div>
-                            <div><div class="u-muted-sm u-mb3">失败原因</div>
-                                 <div v-if="keyDetail.cooling" class="u-muted-sm" style="color:var(--color-warning);margin-top:4px;" :title="keyCooldownTitle(keyDetail)">{{ keyCooldownRemaining(keyDetail) }}</div>
-                                <div style="color:keyDetail.failure_reason ? 'var(--color-danger)' : 'var(--text-muted)';">{{ keyDetail.failure_reason || '—' }}</div></div>
-                        </div>
-                    </div>
-
-                    <div class="glass-card" style="padding:18px;">
-                        <div class="card-header-row u-mb12">
-                            <span class="card-title">服务模型（{{ (keyDetail.models || []).length }}）</span>
-                            <span style="font-size:0.76rem;color:var(--text-muted);">🔒 = 该 Key 被限制服务此模型，点击模型查看详情</span>
-                        </div>
-                        <div v-if="!(keyDetail.models && keyDetail.models.length)" style="color:var(--text-muted);font-size:0.84rem;">该 Key 暂无可服务模型（可尝试"发现模型"）</div>
-                        <div v-else style="display:flex;flex-wrap:wrap;gap:6px;">
-                            <span v-for="m in keyDetail.models" :key="'dkm-'+m.id" :title="m.blocked ? ('已被限制服务该模型：' + (m.reason || '')) : ('可服务模型 ' + m.model)"
-                                  :style="{ display:'inline-flex', alignItems:'center', fontSize:'0.78rem', padding:'3px 10px', borderRadius:'6px', cursor:'pointer',
-                                      background: m.blocked ? 'rgba(239,68,68,0.1)' : 'rgba(56,189,248,0.08)',
-                                      color: m.blocked ? 'var(--color-danger)' : 'var(--color-primary)',
-                                      border:'1px solid ' + (m.blocked ? 'rgba(239,68,68,0.25)' : 'rgba(56,189,248,0.2)') }"
-                                  @click="openDetail('rapi', m.id)">
-                                <span v-if="m.blocked" style="margin-right:3px;">🔒</span>{{ m.alias || ('模型-'+m.id) }} ›
-                            </span>
-                        </div>
-                    </div>
-                </template>
-
-                <template v-else>
-                <div class="toolbar">
-                    <div class="search-container toolbar__search">
-                        <svg class="search-icon-svg" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-                        <input type="text" class="form-control" placeholder="模糊过滤密钥标签、Token 或平台名称..." v-model="keysSearchQuery">
-                    </div>
-                    <select class="form-control toolbar__select" v-model="keyPlatformFilter">
-                        <option value="">全部平台</option>
-                        <option v-for="p in platforms" :key="'kf-'+p.id" :value="String(p.id)">{{ p.name }}</option>
-                    </select>
-                    <button class="btn btn-primary btn-add toolbar__end" @click="openKeyModal(null)">+ 添加密钥</button>
-                </div>
-                <p style="font-size:0.78rem;color:var(--text-muted);margin:-6px 0 14px;">
-                    同一平台下多个 Key 按序（#0 → #1 → …）轮换，429 / 503 自动切换；免费 Key 优先、同资费组先到期先用，到期自动禁用。点击行查看详情。
-                </p>
-
-                <div class="table-responsive">
-                    <table>
-                        <thead>
-                            <tr>
-                                <th style="width:44px;" title="平台内轮换顺序（#0 → #1 → …）">#</th>
-                                <th>平台</th>
-                                <th>密钥</th>
-                                <th>资费</th>
-                                <th>有效期</th>
-                                <th>状态</th>
-                                <th title="该 Key 可服务的模型：普通 = 平台全量或白名单；🔒 = 被限制服务该模型">服务模型</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <tr v-for="k in sortedKeys" :key="k.id" :id="'el-k'+k.id"
-                                class="u-pointer"
-                                @click="openDetail('key', k.id)">
-                                <td style="text-align:center;font-family:var(--font-mono);font-weight:700;color:var(--color-secondary);">{{ k.key_index }}</td>
-                                <td class="u-nowrap" @click.stop>
-                                    <span class="platform-type type-static" style="max-width:120px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;cursor:pointer;"
-                                          @click="openDetail('platform', k.platform_id)" title="查看平台详情">{{ k.platform_name || ('平台-'+k.platform_id) }}</span>
-                                </td>
-                                <td style="max-width:230px;">
-                                    <div class="key-token-display" :title="k.token">{{ maskToken(k.token) }}</div>
-                                </td>
-                                    <td>
-                                        <span v-if="k.is_free"
-                                              style="display:inline-flex;align-items:center;font-size:0.7rem;padding:1px 8px;border-radius:12px;font-weight:600;background:rgba(168,85,247,0.1);color:var(--color-primary,#a855f7);border:1px solid rgba(168,85,247,0.3);">
-                                            免费
-                                        </span>
-                                        <span v-else
-                                              style="display:inline-flex;align-items:center;font-size:0.7rem;padding:1px 8px;border-radius:12px;font-weight:600;background:rgba(100,116,139,0.1);color:var(--text-secondary);border:1px solid rgba(100,116,139,0.25);">
-                                            付费
-                                        </span>
-                                    </td>
-                                    <td class="u-nowrap">
-                                        <span v-if="k.expires_at && isKeyExpired(k)"
-                                              :title="'已于 ' + formatKeyExpiry(k.expires_at) + ' 过期'"
-                                              style="display:inline-flex;align-items:center;font-size:0.7rem;padding:1px 8px;border-radius:12px;font-weight:600;background:rgba(239,68,68,0.12);color:var(--color-danger);border:1px solid rgba(239,68,68,0.35);">
-                                            ⌛ {{ formatKeyExpiry(k.expires_at) }}
-                                        </span>
-                                        <span v-else-if="k.expires_at"
-                                              :title="'到期 ' + formatKeyExpiry(k.expires_at)"
-                                              style="display:inline-flex;align-items:center;font-size:0.7rem;padding:1px 8px;border-radius:12px;font-weight:600;background:rgba(59,130,246,0.1);color:#3b82f6;border:1px solid rgba(59,130,246,0.3);">
-                                            ⏱ {{ formatKeyExpiry(k.expires_at) }}
-                                        </span>
-                                        <span v-else
-                                              style="display:inline-flex;align-items:center;font-size:0.7rem;padding:1px 8px;border-radius:12px;font-weight:600;background:rgba(100,116,139,0.08);color:var(--text-muted);border:1px solid rgba(100,116,139,0.2);">
-                                            ♾ 永久
-                                        </span>
-                                    </td>
-                                    <td class="u-nowrap">
-                                        <span :style="keyBadgeStyle(k)" :title="keyCooldownTitle(k)" style="font-size:0.74rem;">{{ keyHealthLabel(k) }}</span>
-                                        <div v-if="k.cooling" style="font-size:0.68rem;color:var(--color-warning);margin-top:3px;white-space:nowrap;" :title="keyCooldownTitle(k)">
-                                            {{ keyCooldownRemaining(k) }}
-                                        </div>
-                                    </td>
-                                    <td style="max-width:220px;" @click.stop>
-                                        <div v-if="k.models && k.models.length" style="display:flex;flex-wrap:wrap;gap:4px;">
-                                            <span v-for="m in k.models.slice(0,4)" :key="'km-'+k.id+'-'+m.id"
-                                                  :title="m.blocked ? ('已被限制服务该模型：' + (m.reason || '')) : ('可服务模型 ' + m.model)"
-                                                  :style="{ display:'inline-flex', alignItems:'center', fontSize:'0.7rem', padding:'1px 7px', borderRadius:'4px', cursor:'pointer',
-                                                      background: m.blocked ? 'rgba(239,68,68,0.1)' : 'rgba(56,189,248,0.08)',
-                                                      color: m.blocked ? 'var(--color-danger)' : 'var(--color-primary)',
-                                                      border:'1px solid ' + (m.blocked ? 'rgba(239,68,68,0.25)' : 'rgba(56,189,248,0.2)') }"
-                                                  @click="openDetail('rapi', m.id)">
-                                                <span v-if="m.blocked" style="margin-right:3px;">🔒</span>{{ m.alias || ('模型-'+m.id) }}
-                                            </span>
-                                            <span v-if="k.models.length > 4" style="font-size:0.7rem;color:var(--text-muted);align-self:center;" :title="k.models.slice(4).map(m => m.alias).join('、')">+{{ k.models.length - 4 }}</span>
-                                        </div>
-                                        <span v-else class="u-muted-lg">—</span>
-                                    </td>
-                            </tr>
-                            <tr v-if="sortedKeys.length === 0">
-                                <td colspan="7" style="text-align:center;color:var(--text-muted);padding:32px;">暂无密钥</td>
-                            </tr>
-                        </tbody>
-                    </table>
-                </div>
-                </template>
-            </div>
-
-            <!-- 3. RAPI tab -->
-            <div v-if="activeTab === 'rapis'" class="tab-pane">
-                <!-- 模型详情页 -->
-                <template v-if="detail.type === 'rapi' && rapiDetail">
-                    <div class="toolbar">
-                        <button class="btn btn-secondary btn-sm" @click="closeDetail">← 返回列表</button>
-                        <span class="toolbar__title u-mono">{{ rapiDisplayName(rapiDetail) }}</span>
-                        <span class="platform-type type-static u-pointer" @click="openDetail('platform', rapiDetail.platform_id)" title="查看平台详情">{{ getPlatformName(rapiDetail.platform_id) }} ›</span>
-                        <span v-if="isRapiUndefined(rapiDetail)"
-                              class="chip" style="cursor:default;color:var(--color-warning);border-color:rgba(245,158,11,0.3);background:rgba(245,158,11,0.08);"
-                              title="四段身份（厂商/系列/版本/后缀）未补全">未定义</span>
-                        <span :class="['plat-toggle', rapiDetail.enabled ? (rapiDetail.available ? 'on' : 'invalid') : 'off']" class="u-noevents">
-                            <span class="plat-toggle-dot"></span>
-                            {{ rapiDetail.enabled ? (rapiDetail.available ? '生效' : '失效') : '禁用' }}
-                        </span>
-                        <div class="u-flex-gap8 toolbar__end">
-                            <button v-if="isRapiUndefined(rapiDetail)" class="btn btn-sm" style="background:rgba(245,158,11,0.12);color:var(--color-warning);border:1px solid rgba(245,158,11,0.3);" @click="openRapiModal(rapiDetail)" title="补全厂商/系列/版本/后缀四段身份，保存后清除未定义标记并自动挂入生成接口">定义属性</button>
-                            <button v-if="rapiDetail.enabled && !rapiDetail.available" class="btn btn-sm" style="background:rgba(239,68,68,0.12);color:var(--color-danger);border:1px solid rgba(239,68,68,0.3);" @click="restoreRapi(rapiDetail)" title="重试连接，成功则恢复生效状态">重试</button>
-                            <button class="plat-toggle" :class="rapiDetail.enabled ? 'on' : 'off'" @click="toggleRapi(rapiDetail)">
-                                <span class="plat-toggle-dot"></span>
-                                {{ rapiDetail.enabled ? '生效' : '禁用' }}
-                            </button>
-                            <button class="btn btn-secondary btn-sm" @click="testRapiInPlayground(rapiDetail)" title="带到 Playground 并预选该模型与一把可用 Key，直接发测试请求">测试</button>
-                            <button class="btn btn-secondary btn-sm" @click="openAddToLapiModal(rapiDetail)" title="将此模型加入某个已有接口的路由链末尾">添加到接口</button>
-                            <button class="btn btn-secondary btn-sm" @click="openLapiFromRapi(rapiDetail)" title="新建接口，接口名默认为该模型名">新建接口</button>
-                            <button class="btn btn-primary btn-sm" @click="openRapiModal(rapiDetail)">修改</button>
-                        </div>
-                    </div>
-
-                    <div class="glass-card" style="padding:18px;margin-bottom:16px;">
-                        <div class="card-header-row u-mb12"><span class="card-title">基本信息</span></div>
-                        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px 28px;font-size:0.85rem;">
-                            <div><div class="u-muted-sm u-mb3">模型名称</div>
-                                <div style="font-family:var(--font-mono);font-weight:600;color:var(--color-primary);">{{ rapiDisplayName(rapiDetail) }}</div></div>
-                            <div><div class="u-muted-sm u-mb3">模型备注</div>
-                                <div class="u-primary">{{ rapiDetail.notes || '—' }}</div></div>
-                            <div><div class="u-muted-sm u-mb3">上游原始模型名</div>
-                                <div style="font-family:var(--font-mono);color:var(--text-secondary);font-style:italic;">{{ rapiDetail.model || '—' }}</div></div>
-                            <div><div class="u-muted-sm u-mb3">厂商 / 系列 / 版本 / 后缀</div>
-                                <div style="color:var(--text-primary);font-family:var(--font-mono);">{{ [rapiDetail.vendor, rapiDetail.series, rapiDetail.version, rapiDetail.suffix].filter(x => x).join(' · ') || '—' }}</div></div>
-                            <div><div class="u-muted-sm u-mb3">来源</div>
-                                <div class="u-primary">{{ rapiDetail.source === 'auto_discover' ? '自动发现' : '手动添加' }}</div></div>
-                            <div><div class="u-muted-sm u-mb3">失败原因</div>
-                                <div v-if="!rapiDetail.available" style="color:var(--color-danger);">{{ rapiDetail.unavailable_reason || '平台级失效（如 403/402），需手动恢复' }}</div>
-                                <div v-else class="u-muted">—</div></div>
-                            <div><div class="u-muted-sm u-mb3">自定义 Headers</div>
-                                <div class="u-primary">{{ (rapiDetail.custom_headers && rapiDetail.custom_headers !== '[]') ? rapiDetail.custom_headers : '—' }}</div></div>
-                        </div>
-                    </div>
-
-                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
-                        <div class="glass-card" style="padding:18px;">
-                            <div class="card-header-row u-mb12">
-                                <span class="card-title">Key 池（{{ keyPoolForRapi(rapiDetail).keys.length }}{{ keyPoolForRapi(rapiDetail).restricted ? ' · 🔒 白名单受限' : '' }}）</span>
-                            </div>
-                            <div v-if="keyPoolForRapi(rapiDetail).all.length === 0" style="color:var(--text-muted);font-size:0.84rem;">所属平台暂无 Key</div>
-                            <div v-else style="display:flex;flex-direction:column;gap:6px;">
-                                <div v-for="k in keyPoolForRapi(rapiDetail).keys" :key="'rdk-'+k.id"
-                                     style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.84rem;padding:5px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.05);"
-                                     @click="openDetail('key', k.id)">
-                                    <span :style="keyBadgeStyle(k)">{{ keyHealthMeta[keyHealth(k)].icon }} {{ keyShortLabel(k) }}</span>
-                                    <span style="font-family:var(--font-mono);color:var(--text-muted);">#{{ k.key_index }}</span>
-                                    <span class="u-flex1"></span>
-                                    <span class="u-muted">›</span>
-                                </div>
-                                <template v-for="k in blockedKeysForRapi(rapiDetail)" :key="'rdblk-'+k.id">
-                                    <div v-if="!keyPoolForRapi(rapiDetail).keys.some(x => x.id === k.id)"
-                                         style="display:flex;align-items:center;gap:8px;font-size:0.84rem;padding:5px 8px;border-radius:6px;border:1px dashed rgba(148,163,184,0.3);">
-                                        <span :style="keyBadgeStyleFor(k, rapiDetail)" class="u-pointer" @click="openDetail('key', k.id)">🔒 {{ keyShortLabel(k) }}</span>
-                                        <span style="flex:1;font-size:0.74rem;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" :title="keyBadgeTitleFor(k, rapiDetail)">{{ (keyModelBlock(k, rapiDetail) || {}).reason || '无权访问此模型' }}</span>
-                                        <button class="btn btn-secondary btn-sm" @click="unblockKeyModel(k, rapiDetail)">解除限制</button>
-                                    </div>
-                                </template>
-                                <div v-if="poolWarning(rapiDetail)" style="font-size:0.76rem;color:var(--color-danger);">{{ poolWarning(rapiDetail) }}</div>
-                            </div>
-                        </div>
-                        <div class="glass-card" style="padding:18px;">
-                            <div class="card-header-row u-mb12">
-                                <span class="card-title">所属接口（{{ lapisForRapi(rapiDetail).length }}）</span>
-                                <span style="font-size:0.76rem;color:var(--text-muted);">使用该模型的路由链</span>
-                            </div>
-                            <div v-if="lapisForRapi(rapiDetail).length === 0" style="color:var(--text-muted);font-size:0.84rem;">暂无接口使用该模型，可点击上方"添加到接口"或"新建接口"</div>
-                            <div v-else style="display:flex;flex-direction:column;gap:6px;">
-                                <div v-for="l in lapisForRapi(rapiDetail)" :key="'rdl-'+l.id"
-                                     style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.84rem;padding:5px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.05);"
-                                     @click="openDetail('lapi', l.id)">
-                                    <span style="font-family:var(--font-mono);font-weight:600;color:var(--color-primary);">{{ l.alias }}</span>
-                                    <span v-if="!l.enabled" class="u-muted-xs">禁用</span>
-                                    <span class="u-flex1"></span>
-                                    <span class="u-muted">›</span>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- 调用情况：按日志里的 "alias [平台名]" 精确匹配 -->
-                    <usage-panel kind="model" :name="rapiLogKey(rapiDetail)"></usage-panel>
-                </template>
-
-                <template v-else>
-                <div class="toolbar">
-                    <div class="search-container toolbar__search">
-                        <svg class="search-icon-svg" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-                        <input type="text" class="form-control" placeholder="模糊过滤模型名称、上游模型或所属平台..." v-model="rapiSearchQuery">
-                    </div>
-                    <select class="form-control toolbar__select" v-model="rapiPlatformFilter">
-                        <option value="">全部平台</option>
-                        <option v-for="p in platforms" :key="'rf-'+p.id" :value="String(p.id)">{{ p.name }}</option>
-                    </select>
-                    <button class="btn btn-primary btn-add toolbar__end" @click="openRapiModal(null)">+ 新增模型</button>
-                </div>
-
-                <div class="table-responsive">
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>模型</th>
-                                <th>平台</th>
-                                <th title="使用该模型的本地接口（点击跳转）">接口</th>
-                                <th>状态</th>
-                                <th title="该模型可使用的平台 Key 及其实时状态：🟢正常 🟡冷却 🔴永久失效 ⚫禁用 ⌛过期；🔒受限 = 仅使用白名单 Key">Key 池</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <tr v-for="rapi in sortedRapis" :key="rapi.id" :id="'el-r'+rapi.id"
-                                class="u-pointer"
-                                @click="openDetail('rapi', rapi.id)">
-                                <td style="max-width:260px;">
-                                    <span style="font-weight:600;color:var(--color-primary);font-family:var(--font-mono);">{{ rapiDisplayName(rapi) }}</span>
-                                    <span v-if="isRapiUndefined(rapi)"
-                                          class="u-pointer"
-                                          title="四段身份（厂商/系列/版本/后缀）未补全，点击定义属性"
-                                          style="margin-left:6px;font-size:0.66rem;font-weight:700;color:var(--color-warning);background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3);border-radius:3px;padding:1px 6px;white-space:nowrap;"
-                                          @click.stop="openDefineAttrs(rapi)">未定义</span>
-                                    <div v-if="!rapi.available"
-                                         style="display:flex;align-items:center;gap:4px;font-size:0.72rem;color:var(--color-danger);margin-top:3px;"
-                                         :title="rapi.unavailable_reason || '平台级失效（如 403/402），需手动恢复'">
-                                        <svg style="width:11px;height:11px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                                        <span style="font-weight:600;">失效</span>
-                                    </div>
-                                </td>
-                                <td class="u-nowrap" @click.stop>
-                                    <span class="platform-type type-static" style="max-width:110px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;cursor:pointer;"
-                                          @click="openDetail('platform', rapi.platform_id)" title="查看平台详情">
-                                        {{ getPlatformName(rapi.platform_id) }}
-                                    </span>
-                                </td>
-                                <td style="max-width:170px;" @click.stop>
-                                    <div v-if="lapisForRapi(rapi).length" style="display:flex;flex-wrap:wrap;gap:4px;">
-                                        <span v-for="l in lapisForRapi(rapi).slice(0,3)" :key="'rl-'+rapi.id+'-'+l.id"
-                                              style="font-size:0.7rem;padding:1px 7px;border-radius:4px;background:rgba(245,158,11,0.08);color:var(--color-warning);border:1px solid rgba(245,158,11,0.25);cursor:pointer;"
-                                              :title="'接口 ' + l.alias"
-                                              @click="openDetail('lapi', l.id)">{{ l.alias }}</span>
-                                        <span v-if="lapisForRapi(rapi).length > 3" style="font-size:0.7rem;color:var(--text-muted);align-self:center;">+{{ lapisForRapi(rapi).length - 3 }}</span>
-                                    </div>
-                                    <span v-else class="u-muted-lg">—</span>
-                                </td>
-                                <td>
-                                    <span :class="['plat-toggle', rapi.enabled ? (rapi.available ? 'on' : 'invalid') : 'off']" class="u-noevents">
-                                        <span class="plat-toggle-dot"></span>
-                                        {{ rapi.enabled ? (rapi.available ? '生效' : '失效') : '禁用' }}
-                                    </span>
-                                </td>
-                                <td style="max-width:240px;" @click.stop>
-                                    <template v-if="keyPoolForRapi(rapi).all.length === 0">
-                                        <span class="u-muted-lg">— 平台无 Key</span>
-                                    </template>
-                                    <template v-else>
-                                        <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
-                                            <span v-if="keyPoolForRapi(rapi).restricted"
-                                                  title="该模型只使用白名单内的 Key，平台其他 Key 不参与轮换"
-                                                  style="font-size:0.66rem;font-weight:600;color:var(--color-secondary,#38bdf8);background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.22);border-radius:3px;padding:0 5px;white-space:nowrap;">🔒 受限</span>
-                                            <span v-for="k in keyPoolForRapi(rapi).keys.filter(kk => !keyModelBlock(kk, rapi)).slice(0,4)" :key="k.id"
-                                                  :style="keyBadgeStyle(k)" :title="keyBadgeTitle(k, rapi)"
-                                                  class="u-pointer" @click="openDetail('key', k.id)">
-                                                {{ keyHealthMeta[keyHealth(k)].icon }} {{ keyShortLabel(k) }}
-                                            </span>
-                                            <span v-for="k in blockedKeysForRapi(rapi).slice(0,2)" :key="'blk'+k.id"
-                                                  :style="keyBadgeStyleFor(k, rapi)" :title="keyBadgeTitleFor(k, rapi)"
-                                                  class="u-pointer" @click="openDetail('key', k.id)">
-                                                🔒 {{ keyShortLabel(k) }}
-                                            </span>
-                                            <span v-if="poolOverflow(rapi) > 0"
-                                                  class="u-muted-xs">+{{ poolOverflow(rapi) }}</span>
-                                            <span v-if="keyPoolForRapi(rapi).restricted && keyPoolForRapi(rapi).keys.length === 0"
-                                                  style="font-size:0.7rem;color:var(--color-danger);font-weight:600;"
-                                                  title="key_ids 白名单未匹配到该平台的任何 Key，模型请求将直接失败">⚠ 白名单未匹配</span>
-                                        </div>
-                                        <div v-if="poolWarning(rapi)"
-                                             style="margin-top:3px;font-size:0.72rem;color:var(--color-danger);display:flex;align-items:center;gap:4px;line-height:1.35;">
-                                            <svg style="width:11px;height:11px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                                            <span>{{ poolWarning(rapi) }}</span>
-                                        </div>
-                                    </template>
-                                </td>
-                            </tr>
-                            <tr v-if="sortedRapis.length === 0">
-                                <td colspan="5" style="text-align:center;color:var(--text-muted);padding:32px;">暂无模型</td>
                             </tr>
                         </tbody>
                     </table>
@@ -3187,7 +2621,7 @@
                                 {{ lapiDetail.enabled ? '生效' : '禁用' }}
                             </button>
                             <button class="btn btn-secondary btn-sm" @click="editLapiRoutes(lapiDetail)">{{ isAutoLapi(lapiDetail) ? '调整节点顺序' : '编排路由链' }}</button>
-                            <button v-if="!isAutoLapi(lapiDetail)" class="btn btn-secondary btn-sm" @click="openLapiNodes(lapiDetail)">调用节点（平台/Key/接口）</button>
+                            <button v-if="!isAutoLapi(lapiDetail)" class="btn btn-secondary btn-sm" @click="openLapiNodes(lapiDetail)">调用节点</button>
                             <button v-if="!isAutoLapi(lapiDetail)" class="btn btn-primary btn-sm" @click="openLapiModal(lapiDetail)">修改</button>
                         </div>
                     </div>
@@ -3215,10 +2649,6 @@
                     <div class="glass-card" style="padding:18px;">
                         <div class="card-header-row u-mb12">
                             <span class="card-title">路由链（{{ (lapiDetail._rapis || []).length + (lapiDetail._nodes || []).length }} 个节点，按序容灾）</span>
-                            <div class="u-flex-gap8">
-                                <button class="btn btn-secondary btn-sm" @click="editLapiRoutes(lapiDetail)">{{ isAutoLapi(lapiDetail) ? '调整顺序 ›' : '编排 ›' }}</button>
-                                <button v-if="!isAutoLapi(lapiDetail)" class="btn btn-secondary btn-sm" @click="openLapiNodes(lapiDetail)">调用节点 ›</button>
-                            </div>
                         </div>
                         <div v-if="!((lapiDetail._rapis && lapiDetail._rapis.length) || (lapiDetail._nodes && lapiDetail._nodes.length))" style="color:var(--text-muted);font-size:0.84rem;">暂无编排节点，点击"编排"添加</div>
                         <div v-else style="display:flex;flex-direction:column;gap:6px;">
@@ -4007,22 +3437,6 @@
                                 </div>
                             </div>
 
-                            <!-- 密钥管理入口：跳转到独立的"密钥管理"页（按当前平台过滤） -->
-                            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;padding-top:14px;border-top:1px dashed rgba(255,255,255,0.1);">
-                                <div>
-                                    <label style="font-weight:600;display:block;">API 密钥</label>
-                                    <small class="u-muted">多个 Key 按顺序轮换，遭遇 429/503 自动切换</small>
-                                </div>
-                                <div style="display:flex;gap:8px;">
-                                    <button v-if="platformModal.item" class="btn btn-secondary btn-sm" @click="fetchPlatformModels(platformModal.item)" title="拉取该平台的上游模型列表并导入">
-                                        🔍 发现模型
-                                    </button>
-                                    <button v-if="platformModal.item" class="btn btn-primary" @click="openKeysTab(platformModal.item)">
-                                        🔑 管理密钥
-                                    </button>
-                                </div>
-                            </div>
-
                             <!-- 平台操作：启用/禁用、重试、探测（仅编辑已有平台时显示，全部在弹窗内完成） -->
                             <div v-if="platformModal.item" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:14px;padding-top:14px;border-top:1px dashed rgba(255,255,255,0.1);">
                                 <span style="font-weight:600;font-size:0.86rem;">平台操作</span>
@@ -4053,10 +3467,7 @@
                 </div>
             </div>
 
-            <!-- 1b. (removed) platform keys CRUD moved to the dedicated "密钥管理" tab;
-                 the platform edit modal's "管理密钥" button now jumps there. -->
-
-            <!-- 1c. KEY ADD/EDIT MODAL (密钥管理 tab) -->
+            <!-- 1b. KEY ADD/EDIT MODAL（在平台详情页内弹窗管理） -->
             <div v-if="keyModal.show" class="modal-overlay" v-close-on-backdrop="closeKeyModal">
                 <div class="modal-container">
                     <div class="modal-header">
@@ -4252,59 +3663,6 @@
                                 class="btn btn-danger" @click="deleteRapi(rapiModal.item)">删除</button>
                         <button v-if="!addChain.active" class="btn btn-primary" @click="saveRapi">保存配置</button>
                         <button v-else class="btn btn-primary" @click="chainNextRapi">保存并完成 ›</button>
-                    </div>
-                </div>
-            </div>
-
-            <!-- 2b. RAPI CUSTOM HEADERS MODAL (kept for backwards compat but no longer shown from cards) -->
-            <div v-if="headersModal.show" class="modal-overlay" v-close-on-backdrop="closeHeadersModal">
-                <div class="modal-container" style="max-width:680px;">
-                    <div class="modal-header">
-                        <h3>自定义 HTTP Headers — {{ headersModal.rapi ? rapiDisplayName(headersModal.rapi) : '' }}</h3>
-                        <button class="btn btn-secondary btn-sm" @click="closeHeadersModal">✕</button>
-                    </div>
-                    <div class="modal-body">
-                        <p style="font-size:0.85rem;color:var(--text-secondary);margin-bottom:16px;">
-                            定义访问该上游模型时附加的 HTTP 请求头。定量值直接填写；变量值支持以下占位符：
-                            <code style="background:rgba(255,255,255,0.06);padding:1px 5px;border-radius:4px;">{{timestamp}}</code> (当前 Unix 秒) 、
-                            <code style="background:rgba(255,255,255,0.06);padding:1px 5px;border-radius:4px;">{{uuid}}</code> (随机 UUID v4)。
-                        </p>
-
-                        <!-- 已有 headers 列表 -->
-                        <div v-if="headersModal.headers.length > 0" style="margin-bottom:16px;display:flex;flex-direction:column;gap:8px;">
-                            <div v-for="(h, idx) in headersModal.headers" :key="idx"
-                                 style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:center;">
-                                <input type="text" class="form-control" placeholder="Header 名 (如 Cookie)" v-model="h.key"
-                                       style="font-family:var(--font-mono);font-size:0.85rem;">
-                                <input type="text" class="form-control" placeholder="值 (如 session=abc 或 {{timestamp}})" v-model="h.value"
-                                       style="font-family:var(--font-mono);font-size:0.85rem;">
-                                <button class="btn btn-danger btn-sm btn-icon" @click="headersModal.headers.splice(idx,1)" title="删除此项">
-                                    <svg style="width:13px;height:13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-                                </button>
-                            </div>
-                        </div>
-                        <div v-else style="color:var(--text-muted);font-size:0.85rem;margin-bottom:16px;">
-                            暂无自定义头，点击下方按钮添加。
-                        </div>
-
-                        <button class="btn btn-secondary btn-sm" @click="headersModal.headers.push({key:'',value:''})">+ 添加一行</button>
-
-                        <!-- 快捷模板 -->
-                        <div style="margin-top:20px;padding-top:16px;border-top:1px solid rgba(255,255,255,0.06);">
-                            <p style="font-size:0.82rem;color:var(--text-secondary);margin-bottom:10px;">快速插入常用模板：</p>
-                            <div class="u-flex-gap8">
-                                <button class="btn btn-secondary btn-sm" @click="headersModal.headers.push({key:'Cookie',value:''})">Cookie</button>
-                                <button class="btn btn-secondary btn-sm" @click="headersModal.headers.push({key:'X-Request-ID',value:'{{uuid}}'})">请求 ID (UUID)</button>
-                                <button class="btn btn-secondary btn-sm" @click="headersModal.headers.push({key:'X-Timestamp',value:'{{timestamp}}'})">时间戳</button>
-                                <button class="btn btn-secondary btn-sm" @click="headersModal.headers.push({key:'X-Client-ID',value:''})">客户端标识</button>
-                                <button class="btn btn-secondary btn-sm" @click="headersModal.headers.push({key:'Referer',value:''})">Referer</button>
-                                <button class="btn btn-secondary btn-sm" @click="headersModal.headers.push({key:'User-Agent',value:''})">User-Agent</button>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="modal-footer">
-                        <button class="btn btn-secondary" @click="closeHeadersModal">取消</button>
-                        <button class="btn btn-primary" @click="saveHeaders">保存配置</button>
                     </div>
                 </div>
             </div>
@@ -4604,43 +3962,11 @@
                 </div>
             </div>
 
-            <!-- 4b. ADD-TO-LAPI QUICK MODAL -->
-            <div v-if="addToLapiModal.show" class="modal-overlay" v-close-on-backdrop="closeAddToLapiModal">
-                <div class="modal-container" style="max-width:440px;">
-                    <div class="modal-header">
-                        <h3>添加到 LAPI 路由链</h3>
-                        <button class="btn btn-secondary btn-sm" @click="closeAddToLapiModal">✕</button>
-                    </div>
-                    <div class="modal-body">
-                        <p style="font-size:0.85rem;color:var(--text-secondary);margin-bottom:14px;">
-                            将模型 <code style="color:var(--color-primary);">{{ addToLapiModal.rapi ? rapiDisplayName(addToLapiModal.rapi) : '' }}</code> 追加到所选 LAPI 路由链的末尾。
-                        </p>
-                        <div class="form-group">
-                            <label>选择目标 LAPI 接口</label>
-                            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">
-                                <button v-for="l in addToLapiSortedLapis" :key="l.id"
-                                    @click="addToLapiModal.selectedLapiId = l.id"
-                                    class="rapi-quick-btn"
-                                    :class="{ 'rapi-quick-btn-match': addToLapiModal.selectedLapiId === l.id }"
-                                    style="border-radius:8px;">
-                                    <span style="font-family:var(--font-mono);font-size:0.82rem;">{{ l.alias }}</span>
-                                    <span v-if="l._score > 0" style="font-size:0.7rem;color:var(--color-primary);margin-left:4px;">●</span>
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="modal-footer">
-                        <button class="btn btn-secondary" @click="closeAddToLapiModal">取消</button>
-                        <button class="btn btn-primary" :disabled="!addToLapiModal.selectedLapiId" @click="confirmAddToLapi">确认追加</button>
-                    </div>
-                </div>
-            </div>
-
             <!-- 5. LAPI CREATE/EDIT SETTINGS MODAL -->
             <div v-if="lapiModal.show" class="modal-overlay" v-close-on-backdrop="closeLapiModal">
                 <div class="modal-container">
                     <div class="modal-header">
-                        <h3>{{ lapiModal.item ? '修改本地接口' : (lapiModal.fromRapiId ? '从模型新建本地接口 (LAPI)' : '新建本地接口 (LAPI)') }}</h3>
+                        <h3>{{ lapiModal.item ? '修改本地接口' : '新建本地接口 (LAPI)' }}</h3>
                         <button class="btn btn-secondary btn-sm" @click="closeLapiModal">✕</button>
                     </div>
                     <div class="modal-body">
@@ -4670,9 +3996,6 @@
                                 <input type="text" class="form-control" placeholder="例如 luna xhigh / sonnet" v-model="lapiModal.form.suffix" autocomplete="off">
                             </div>
                         </div>
-                        <p v-if="lapiModal.fromRapiId" style="font-size:0.78rem;color:var(--text-muted);margin:4px 0 0;">
-                            接口名已默认为模型名称；保存后该模型将自动加入此接口的路由链。
-                        </p>
                     </div>
                     <div class="modal-footer">
                         <button class="btn btn-secondary" @click="closeLapiModal">取消</button>
@@ -5075,19 +4398,28 @@
                 // TABS
                 const activeTab = ref('dashboard');
                 const localNavOpen = ref(true); // 本地配置子菜单展开
-                const localTabs = ['overview','platforms','keys','rapis','attrs','lapis','logs','playground'];
+                const localTabs = ['platforms','attrs','lapis','logs','playground'];
                 const isLocalTabActive = computed(() => localTabs.includes(activeTab.value));
                 const gatewayLive = ref(true);
 
-                // DETAIL VIEW — 汇总页点击行进入对应实体的详情页；详情页内展示
-                // 备注与操作按钮，修改/删除必须先点击"修改"进入编辑弹窗。
+                // DETAIL VIEW — 详情页只保留平台 / 接口两类；密钥与模型统一在平台页内弹窗管理。
                 const detail = reactive({ type: null, id: null });
-                const detailTabMap = { platform: 'platforms', key: 'keys', rapi: 'rapis', lapi: 'lapis' };
                 const openDetail = (type, id) => {
+                    if (type === 'key') {
+                        const k = keysList.value.find(x => Number(x.id) === Number(id))
+                            || platforms.value.flatMap(p => p._keys || []).find(x => Number(x.id) === Number(id));
+                        if (k) openKeyModal(k);
+                        return;
+                    }
+                    if (type === 'rapi') {
+                        const r = rapis.value.find(x => Number(x.id) === Number(id));
+                        if (r) openRapiModal(r);
+                        return;
+                    }
                     detail.type = type;
                     detail.id = id;
-                    const tab = detailTabMap[type];
-                    if (activeTab.value !== tab) {
+                    const tab = type === 'platform' ? 'platforms' : (type === 'lapi' ? 'lapis' : null);
+                    if (tab && activeTab.value !== tab) {
                         activeTab.value = tab;
                         refreshData();
                     }
@@ -5256,47 +4588,7 @@
                 
                 // SEARCH & FILTERS
                 const platformSearchQuery = ref('');
-                const overviewSearchQuery = ref('');
-                const rapiSearchQuery = ref('');
 
-                // 「新增未编辑」标记：记录用户点过编辑的实体 id（localStorage，按类型分开存）。
-                // 首次运行（无记录）时把当前已有实体记为基线，之后新增的才显示 new；
-                // 点过编辑（打开编辑弹窗）即写入记录，new 标记消失、不再置顶。
-                const editedStoreKey = {
-                    platform: 'apigw_edited_platforms_v1',
-                    key: 'apigw_edited_keys_v1',
-                    rapi: 'apigw_edited_rapis_v1',
-                };
-                const editedIDs = reactive({ platform: [], key: [], rapi: [] });
-                const readEditedSet = (kind) => {
-                    try {
-                        const raw = localStorage.getItem(editedStoreKey[kind]);
-                        if (raw === null) return null;
-                        const arr = JSON.parse(raw);
-                        return Array.isArray(arr) ? arr.map(String) : [];
-                    } catch (_) { return []; }
-                };
-                const writeEditedSet = (kind, arr) => {
-                    try { localStorage.setItem(editedStoreKey[kind], JSON.stringify(arr)); } catch (_) {}
-                };
-                const seedEditedBaseline = (kind, list) => {
-                    if (readEditedSet(kind) !== null) return;
-                    editedIDs[kind] = (list || []).map((x) => String(x.id));
-                    writeEditedSet(kind, editedIDs[kind]);
-                };
-                const markEdited = (kind, id) => {
-                    if (id === undefined || id === null) return;
-                    const s = String(id);
-                    if (editedIDs[kind].includes(s)) return;
-                    editedIDs[kind].push(s);
-                    writeEditedSet(kind, editedIDs[kind]);
-                };
-                const isNewItem = (kind, id) => !editedIDs[kind].includes(String(id));
-                // 启动时把已记录的「已编辑」集合读进内存（无记录则等首次加载时建基线）。
-                ['platform', 'key', 'rapi'].forEach((kind) => {
-                    const s = readEditedSet(kind);
-                    if (s !== null) editedIDs[kind] = s;
-                });
                 const lapiSearchQuery = ref('');
                 const lapiRouteSearch = ref('');
                 const importSearchQuery = ref('');
@@ -5365,7 +4657,6 @@
                 // One-glyph badge: O / R / A / G so the four protocols stay distinct
                 // in the narrow 协议 column (chat and responses are both "OpenAI").
                 const fmtGlyph = (f) => ({ openai: 'O', openai_responses: 'R', anthropic: 'A', gemini: 'G' }[f] || String(f || '').charAt(0).toUpperCase());
-                const addToLapiModal = reactive({ show: false, rapi: null, selectedLapiId: null });
                 const rapiModal = reactive({ show: false, item: null, form: { platform_id: '', alias: '', model: '', vendor: '', series: '', version: '', suffix: '', notes: '' }, headers: [], keyIDs: [] });
                 // Key whitelist for the RAPI modal: the platform's keys rendered as
                 // checkboxes for the currently selected platform.
@@ -5383,17 +4674,6 @@
 
                 // ---- Key ↔ Model linkage helpers ----
                 // Normalized health of a key, used for badge coloring across list/table/modal.
-                const keyCooldownRemaining = (k) => {
-                    if (!k || !k.cooling || !k.recover_at) return '';
-                    const seconds = Math.max(0, Math.ceil((new Date(k.recover_at).getTime() - Date.now()) / 1000));
-                    if (seconds <= 0) return '即将恢复';
-                    if (seconds < 60) return `${seconds}s 后恢复`;
-                    return `${Math.ceil(seconds / 60)}m 后恢复`;
-                };
-                const keyCooldownTitle = (k) => {
-                    if (!k || !k.cooling) return k && k.failure_reason ? k.failure_reason : '';
-                    return [k.runtime_reason || k.failure_reason || 'Key 暂时冷却', keyCooldownRemaining(k)].filter(Boolean).join(' · ');
-                };
                 const keyHealth = (k) => {
                     if (!k) return 'healthy';
                     if (k.failure_type === 2) return 'permanent';
@@ -5529,27 +4809,7 @@
                     return pname ? alias + ' [' + pname + ']' : alias;
                 };
 
-                // ---- 汇总页自动排序：故障(0) → 警告(1) → 禁用(2) → 正常(3) ----
-                const platformRank = (p) => {
-                    if (p.enabled && !p.available) return 0;
-                    const alerts = platKeyAlerts(p);
-                    const hasDeadModel = rapis.value.some(r => Number(r.platform_id) === Number(p.id) && r.enabled && !r.available);
-                    if (alerts.perm > 0 || alerts.cool > 0 || hasDeadModel) return 1;
-                    if (!p.enabled) return 2;
-                    return 3;
-                };
-                const keyRank = (k) => {
-                    if (k.failure_type === 2 || (k.expires_at && isKeyExpired(k))) return 0;
-                    if (k.cooling || k.failure_type === 1) return 1;
-                    if (!k.enabled) return 2;
-                    return 3;
-                };
-                const rapiRank = (r) => {
-                    if (r.enabled && !r.available) return 0;
-                    if (poolWarning(r) || blockedKeysForRapi(r).length > 0) return 1;
-                    if (!r.enabled) return 2;
-                    return 3;
-                };
+                // ---- 接口自动排序：故障(0) → 警告(1) → 禁用(2) → 正常(3) ----
                 const lapiRank = (l) => {
                     const nodes = l._rapis || [];
                     const valid = nodes.filter(r => r.enabled && r.available).length;
@@ -5565,10 +4825,6 @@
                 // 当前详情页实体对象（detail.type / detail.id 驱动）。
                 const platformDetail = computed(() => detail.type === 'platform'
                     ? (platforms.value.find(p => Number(p.id) === Number(detail.id)) || null) : null);
-                const keyDetail = computed(() => detail.type === 'key'
-                    ? (keysList.value.find(k => Number(k.id) === Number(detail.id)) || null) : null);
-                const rapiDetail = computed(() => detail.type === 'rapi'
-                    ? (rapis.value.find(r => Number(r.id) === Number(detail.id)) || null) : null);
                 const lapiDetail = computed(() => detail.type === 'lapi'
                     ? (lapis.value.find(l => Number(l.id) === Number(detail.id)) || null) : null);
 
@@ -5730,7 +4986,6 @@
                 };
                 const openDefineAttrs = (rapi) => {
                     if (!rapi) return;
-                    openDetail('rapi', rapi.id);
                     openRapiModal(rapi);
                 };
                 // 接口分类：auto = 自动生成（只可调节点顺序）；custom = 自定义
@@ -5743,8 +4998,7 @@
                 const lapiTab = ref('auto');
                 const setLapiTab = (t) => { lapiTab.value = t; };
 
-                const headersModal = reactive({ show: false, rapi: null, headers: [] });
-                const lapiModal = reactive({ show: false, item: null, fromRapiId: 0, form: { alias: '', notes: '', vendor: '', series: '', version: '', suffix: '' } });
+                const lapiModal = reactive({ show: false, item: null, form: { alias: '', notes: '', vendor: '', series: '', version: '', suffix: '' } });
                 const lapiRoutesModal = reactive({ show: false, lapi: null, chain: [], selectedRapiId: '' });
                 // 自定义接口调用节点编辑（platform / key / lapi 引用）。
                 // 模型节点仍走 lapiRoutesModal / lapi_rapi_order；这里只编排
@@ -5869,6 +5123,7 @@
                                     if (info.id === item.id) { delete importWizard.existing[key]; break; }
                                 }
                             }
+                            if (rapiModal.show) closeRapiModal();
                             showToast('成功', '模型已删除', 'success');
                             refreshData();
                         } else {
@@ -5927,7 +5182,7 @@
 
                 // COMPUTED PROPERTIES
 
-                // Global fuzzy filters + auto sort (故障 → 警告 → 禁用 → 正常)
+                // Global fuzzy filters
                 const filteredPlatforms = computed(() => {
                     let list = platforms.value;
                     if (platformSearchQuery.value) {
@@ -5940,75 +5195,15 @@
                     }
                     return list;
                 });
+                // API 管理排序：已启用但尚未配置模型的平台置顶并标感叹号，
+                // 其余（含置顶组内部）按名称字典升序。
+                const platNoModel = (p) => !!p && p.enabled && getPlatformRapiCount(p.id) === 0;
                 const sortedPlatforms = computed(() =>
-                    [...filteredPlatforms.value].sort((a, b) => platformRank(a) - platformRank(b))
-                );
-
-                // 配置总览：平台 / 密钥 / 模型 三块一次性展示。
-                // 排序口径：未编辑的新增项置顶（带 new 标记），其余按字典升序
-                // （localeCompare 'zh'）；同类项归并 = 密钥、模型先按所属平台名归并，
-                // 再在平台内按自身名称升序。
-                const overviewHit = (q, ...vals) => !q || vals.some((v) => (v || '').toLowerCase().includes(q));
-                const overviewPlatforms = computed(() => {
-                    const q = (overviewSearchQuery.value || '').trim().toLowerCase();
-                    return [...platforms.value]
-                        .filter((p) => overviewHit(q, p.name, p.base_url, p.notes))
-                        .sort((a, b) => {
-                            const na = isNewItem('platform', a.id) ? 0 : 1;
-                            const nb = isNewItem('platform', b.id) ? 0 : 1;
-                            if (na !== nb) return na - nb;
-                            return (a.name || '').localeCompare(b.name || '', 'zh');
-                        });
-                });
-                const overviewKeys = computed(() => {
-                    const q = (overviewSearchQuery.value || '').trim().toLowerCase();
-                    const platName = (k) => k.platform_name || getPlatformName(k.platform_id);
-                    return [...keysList.value]
-                        .filter((k) => overviewHit(q, platName(k), k.label, k.token))
-                        .sort((a, b) => {
-                            const na = isNewItem('key', a.id) ? 0 : 1;
-                            const nb = isNewItem('key', b.id) ? 0 : 1;
-                            if (na !== nb) return na - nb;
-                            const d = (platName(a) || '').localeCompare(platName(b) || '', 'zh');
-                            if (d !== 0) return d;
-                            return (a.label || ('#' + a.key_index)).localeCompare(b.label || ('#' + b.key_index), 'zh');
-                        });
-                });
-                const overviewModels = computed(() => {
-                    const q = (overviewSearchQuery.value || '').trim().toLowerCase();
-                    const platName = (r) => getPlatformName(r.platform_id);
-                    return [...rapis.value]
-                        .filter((r) => overviewHit(q, platName(r), rapiDisplayName(r), r.model))
-                        .sort((a, b) => {
-                            const na = isNewItem('rapi', a.id) ? 0 : 1;
-                            const nb = isNewItem('rapi', b.id) ? 0 : 1;
-                            if (na !== nb) return na - nb;
-                            const d = (platName(a) || '').localeCompare(platName(b) || '', 'zh');
-                            if (d !== 0) return d;
-                            return (rapiDisplayName(a) || '').localeCompare(rapiDisplayName(b) || '', 'zh');
-                        });
-                });
-
-                const rapiPlatformFilter = ref('');
-                const filteredRapis = computed(() => {
-                    let list = rapis.value;
-                    if (rapiPlatformFilter.value) list = list.filter(r => String(r.platform_id) === rapiPlatformFilter.value);
-                    if (rapiSearchQuery.value) {
-                        const query = rapiSearchQuery.value.toLowerCase();
-                        list = list.filter(r =>
-                            rapiDisplayName(r).toLowerCase().includes(query) ||
-                            (r.model && r.model.toLowerCase().includes(query)) ||
-                            getPlatformName(r.platform_id).toLowerCase().includes(query)
-                        );
-                    }
-                    return list;
-                });
-                // 模型页：同状态内按统一命名分组排序（相同命名的模型相邻）。
-                const sortedRapis = computed(() =>
-                    [...filteredRapis.value].sort((a, b) => {
-                        const d = rapiRank(a) - rapiRank(b);
-                        if (d !== 0) return d;
-                        return rapiDisplayName(a).localeCompare(rapiDisplayName(b), 'zh');
+                    [...filteredPlatforms.value].sort((a, b) => {
+                        const wa = platNoModel(a) ? 0 : 1;
+                        const wb = platNoModel(b) ? 0 : 1;
+                        if (wa !== wb) return wa - wb;
+                        return (a.name || '').localeCompare(b.name || '', 'zh');
                     })
                 );
 
@@ -6101,14 +5296,6 @@
                         .sort((a, b) => b._score !== a._score ? b._score - a._score : rapiDisplayName(a).localeCompare(rapiDisplayName(b), 'zh'));
                 });
 
-                // LAPIs sorted by name similarity to the RAPI being added
-                const addToLapiSortedLapis = computed(() => {
-                    const rapiName = addToLapiModal.rapi ? rapiDisplayName(addToLapiModal.rapi) : '';
-                    return lapis.value
-                        .map(l => ({ ...l, _score: nameScore(rapiName, l.alias) }))
-                        .sort((a, b) => b._score !== a._score ? b._score - a._score : (a.alias || '').localeCompare(b.alias || ''));
-                });
-
                 // METHODS
                 const setTab = (tab) => {
                     activeTab.value = tab;
@@ -6128,10 +5315,7 @@
                 const getTabTitle = () => {
                     switch (activeTab.value) {
                         case 'dashboard': return '仪表盘系统';
-                        case 'overview': return '配置总览';
-                        case 'platforms': return '平台配置管理';
-                        case 'keys': return '密钥集中管理';
-                        case 'rapis': return '目标模型映射';
+                        case 'platforms': return 'API 管理';
                         case 'attrs': return '模型属性维护';
                         case 'lapis': return '本地路由接口 (LAPI)';
                         case 'logs': return '日志追踪与故障排查';
@@ -6143,10 +5327,7 @@
                 const getTabSubtitle = () => {
                     switch (activeTab.value) {
                         case 'dashboard': return '实时代理吞吐、模型响应健康度及统计报表';
-                        case 'overview': return '平台、密钥、模型一次性展示：按名称字典升序，同类项归并';
-                        case 'platforms': return '管理外部 API 服务商，缓存 Token 及动态口令';
-                        case 'keys': return '跨平台集中管理 API Key：轮换、资费、有效期与失败状态';
-                        case 'rapis': return '设置模型端点、Key 能力白名单与直测验证';
+                        case 'platforms': return '管理 API 服务商，以及平台内的密钥与模型（均在弹窗内维护）';
                         case 'attrs': return '手工维护模型的厂商、系列、版本与后缀；系列+版本即可定义，保存后自动挂入同属性接口';
                         case 'lapis': return '向最终用户暴露的统一别名接口，可编排冗余容灾链';
                         case 'logs': return '查询完整的请求转发时序 Trace，深度查看 failover 详细细节';
@@ -6261,9 +5442,7 @@
                     } catch (e) { showToast('保存失败', String(e), 'error'); }
                 };
                 const jumpToAttention = (it) => {
-                    if (it.kind === 'platform') { setTab('platforms'); }
-                    else if (it.kind === 'key') { setTab('keys'); }
-                    else if (it.kind === 'model') { setTab('rapis'); }
+                    if (it.kind === 'platform' || it.kind === 'key' || it.kind === 'model') { setTab('platforms'); }
                     else if (it.kind === 'interface') { setTab('lapis'); }
                 };
                 const openLogById = async (id) => {
@@ -6325,7 +5504,7 @@
                     return tree;
                 });
 
-                // Jump from an alert to the platform detail page (平台管理 tab)
+                // Jump from an alert to the platform detail page (API管理 tab)
                 const jumpToPlatform = async (pid) => {
                     if (!platforms.value.find(p => Number(p.id) === Number(pid))) {
                         await loadPlatforms();
@@ -6482,7 +5661,6 @@
                         const list = await r.json();
                         // 先渲染列表，密钥详情并行补齐（同 loadLapis 的原因）。
                         platforms.value = list;
-                        seedEditedBaseline('platform', list);
                         await Promise.all(list.map(async (p) => {
                             try {
                                 const kr = await fetch(`/api/platforms/${p.id}/keys`);
@@ -6499,25 +5677,7 @@
                     } catch (e) {}
                 };
 
-                // PLATFORM KEY MANAGEMENT (flat, lives on the dedicated "密钥管理" tab)
-                // Jump to the keys tab filtered to a specific platform — used by the
-                // platform table badge and the platform edit modal's "管理密钥" button.
-                const openKeysTab = (plat) => {
-                    if (platformModal.item) closePlatformModal();
-                    keyPlatformFilter.value = plat ? String(plat.id) : '';
-                    keysSearchQuery.value = '';
-                    setTab('keys');
-                };
-
-                // 平台汇总行的"模型"徽章 → 跳转到模型页并按该平台过滤
-                // （模型发现入口保留在平台详情页的操作按钮中）。
-                const openPlatformModelsTab = (plat) => {
-                    rapiPlatformFilter.value = plat ? String(plat.id) : '';
-                    rapiSearchQuery.value = '';
-                    setTab('rapis');
-                };
-
-                // Key add/edit modal (密钥管理 tab) — same modal pattern as platform/rapi/lapi.
+                // Key add/edit modal（在平台内弹窗管理，与平台/模型/接口弹窗同一风格）
                 const keyModal = reactive({
                     show: false, item: null, platformName: '',
                     form: { platform_id: '', token: '', label: '', is_free: false, expires_at: '' }
@@ -6529,7 +5689,6 @@
                 const openKeyModal = (k, presetPlatformId = 0) => {
                     keyModal.item = k || null;
                     if (k) {
-                        markEdited('key', k.id);
                         keyModal.platformName = k.platform_name || ('平台-' + k.platform_id);
                         keyModal.form = {
                             platform_id: String(k.platform_id),
@@ -6542,7 +5701,7 @@
                         // Pre-select: 链式预设平台 > 当前过滤平台 > 首个平台
                         keyModal.platformName = '';
                         keyModal.form = {
-                            platform_id: String(presetPlatformId || keyPlatformFilter.value || platforms.value[0]?.id || ''),
+                            platform_id: String(presetPlatformId || platforms.value[0]?.id || ''),
                             token: '', label: '', is_free: false, expires_at: ''
                         };
                     }
@@ -6620,7 +5779,6 @@
                                 ? `Key 已删除，并已从 ${removed} 个模型的白名单中剥离。`
                                 : 'Key 已删除并重新排序。', 'success');
                             if (keyModal.item) closeKeyModal();
-                            closeDetail();
                             refreshData();
                         }
                     } catch (e) {}
@@ -6699,7 +5857,6 @@
                         const r = await fetch('/api/rapis');
                         if (r.ok) {
                             rapis.value = await r.json();
-                            seedEditedBaseline('rapi', rapis.value);
                         }
                     } catch (e) {}
                 };
@@ -6817,9 +5974,6 @@
                 const unreadCounts = computed(() => unread.counts);
                 const unreadPanelOpen = ref(false);
                 const keysList = ref([]);
-                const keyPlatformFilter = ref('');
-                // Flat key-management state for the dedicated "密钥管理" tab (table layout).
-                const keysSearchQuery = ref('');
 
                 const loadUnread = async () => {
                     try {
@@ -6889,7 +6043,7 @@
                     }
                     return latest;
                 };
-                const menuToTab = { platforms: 'platforms', keys: 'keys', models: 'rapis', interfaces: 'lapis' };
+                const menuToTab = { platforms: 'platforms', keys: 'platforms', models: 'platforms', interfaces: 'lapis' };
                 // 点击条目：标记该条已读，跳到对应页签，用 highlightEntity 把标记落在
                 // 对象自己那一行上（滚动到可见区并描边高亮）——与全局搜索选中结果
                 // (chooseSearchResult) 用的是同一套定位机制。此前 platforms/models/
@@ -6905,7 +6059,7 @@
                 const unreadOpenTarget = {
                     keys: {
                         load: () => loadKeys(), list: () => keysList.value, missing: '该 Key 已不存在或已被删除',
-                        clearFilters: () => { keysSearchQuery.value = ''; keyPlatformFilter.value = ''; },
+                        clearFilters: () => {},
                     },
                     platforms: {
                         load: () => loadPlatforms(), list: () => platforms.value, missing: '该平台已不存在或已被删除',
@@ -6913,7 +6067,7 @@
                     },
                     models: {
                         load: () => loadRapis(), list: () => rapis.value, missing: '该模型已不存在或已被删除',
-                        clearFilters: () => { rapiSearchQuery.value = ''; rapiPlatformFilter.value = ''; },
+                        clearFilters: () => {},
                     },
                     interfaces: {
                         load: () => loadLapis(), list: () => lapis.value, missing: '该接口已不存在或已被删除',
@@ -6930,6 +6084,14 @@
                     const found = target.list().find(x => Number(x.id) === id);
                     if (!found) {
                         showToast('提示', target.missing, 'warning');
+                        return;
+                    }
+                    if (it.menu === 'keys' || it.menu === 'models') {
+                        // 密钥 / 模型不单独成页：进入所属平台详情，再打开对应编辑弹窗。
+                        await loadPlatforms();
+                        setTab('platforms');
+                        openDetail('platform', found.platform_id);
+                        if (it.menu === 'keys') openKeyModal(found); else openRapiModal(found);
                         return;
                     }
                     target.clearFilters();
@@ -7013,8 +6175,27 @@
                     if (!c) return;
                     searchVisible.value = false;
                     globalSearchQuery.value = '';
+                    const idStr = c.key.slice(1);
+                    if (c.menu === 'keys') {
+                        const k = keysList.value.find(x => String(x.id) === idStr);
+                        if (k) {
+                            setTab('platforms');
+                            openDetail('platform', k.platform_id);
+                            openKeyModal(k);
+                        }
+                        return;
+                    }
+                    if (c.menu === 'models') {
+                        const r = rapis.value.find(x => String(x.id) === idStr);
+                        if (r) {
+                            setTab('platforms');
+                            openDetail('platform', r.platform_id);
+                            openRapiModal(r);
+                        }
+                        return;
+                    }
                     setTab(menuToTab[c.menu]);
-                    highlightEntity(c.menu, c.key.slice(1));
+                    highlightEntity(c.menu, idStr);
                 };
 
                 // ---- Independent keys menu ----
@@ -7023,24 +6204,9 @@
                         const r = await fetch('/api/keys');
                         if (r.ok) {
                             keysList.value = await r.json();
-                            seedEditedBaseline('key', keysList.value);
                         }
                     } catch (e) {}
                 };
-                const filteredKeys = computed(() => {
-                    let list = keysList.value;
-                    if (keyPlatformFilter.value) list = list.filter(k => String(k.platform_id) === keyPlatformFilter.value);
-                    const q = (keysSearchQuery.value || '').trim().toLowerCase();
-                    if (q) {
-                        list = list.filter(k => (k.label || '').toLowerCase().includes(q)
-                            || (k.token || '').toLowerCase().includes(q)
-                            || (k.platform_name || '').toLowerCase().includes(q));
-                    }
-                    return list;
-                });
-                const sortedKeys = computed(() =>
-                    [...filteredKeys.value].sort((a, b) => keyRank(a) - keyRank(b))
-                );
                 const keyHealthLabel = (k) => {
                     if (k.failure_type === 2) return '🔴 永久失效';
                     if (k.cooling || k.failure_type === 1) return '🟡 冷却中';
@@ -7052,19 +6218,14 @@
                     if (!confirm(`确定重置 Key #${k.key_index} 的失败状态吗？系统会发送探测请求验证 key 是否恢复。${sbNote()}`)) return;
                     try {
                         const r = await fetch(`/api/platforms/${k.platform_id}/keys/${k.id}/probe`, { method: 'POST' });
-                        if (r.ok) showToast('成功', 'Key 已恢复正常，失败状态已清除', 'success');
-                        else { const err = await r.json().catch(() => ({})); showToast('重置失败', err.error || `平台返回 ${r.status}`, 'error'); }
+                        if (r.ok) {
+                            k.failure_type = 0;
+                            k.failure_reason = '';
+                            k.cooling = false;
+                            showToast('成功', 'Key 已恢复正常，失败状态已清除', 'success');
+                        } else { const err = await r.json().catch(() => ({})); showToast('重置失败', err.error || `平台返回 ${r.status}`, 'error'); }
                     } catch (e) { showToast('错误', '请求失败: ' + e.message, 'error'); }
                     refreshData();
-                };
-                // 模型发现是平台级能力：从密钥行解析出所属平台后，复用平台页
-                // 的 importWizard 流程拉取并导入上游模型。导入后无白名单的模型
-                // 默认由该平台全部 Key 服务，故会出现在本行的「服务模型」列。
-                const discoverKeyModels = (k) => {
-                    const p = platforms.value.find(x => String(x.id) === String(k.platform_id));
-                    if (!p) { showToast('错误', '未找到该密钥所属平台', 'error'); return; }
-                    // 带上触发发现的 Key：勾选已存在模型保存时，把该 Key 并入其 Key 池。
-                    fetchPlatformModels(p, k.id);
                 };
                 const toggleKeyFlat = async (k) => {
                     const newEnabled = !k.enabled;
@@ -7074,7 +6235,10 @@
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ token: '', label: k.label || '', enabled: newEnabled, is_free: !!k.is_free, expires_at: k.expires_at || null })
                         });
-                        if (r.ok) showToast('成功', `Key #${k.key_index} 已${newEnabled ? '启用' : '禁用'}`, 'success');
+                        if (r.ok) {
+                            k.enabled = newEnabled;
+                            showToast('成功', `Key #${k.key_index} 已${newEnabled ? '启用' : '禁用'}`, 'success');
+                        }
                         else { const err = await r.json().catch(() => ({})); showToast('操作失败', err.error || `服务器返回 ${r.status}`, 'error'); }
                     } catch (e) {}
                     refreshData();
@@ -7091,14 +6255,8 @@
                     loadKeyModelBlocks();
                     loadKeys();
                     if (activeTab.value === 'dashboard') { fetchSyncCenter(); loadInsights(); loadAnalytics(); loadMetrics(); }
-                    if (activeTab.value === 'overview') { loadPlatforms(); loadKeys(); loadRapis(); }
                     if (activeTab.value === 'platforms') { loadPlatforms(); loadRapis(); }
                     if (activeTab.value === 'clients') { loadClientUsage(); }
-                    if (activeTab.value === 'keys') { loadPlatforms(); loadRapis(); }
-                    if (activeTab.value === 'rapis') {
-                        loadPlatforms();
-                        loadRapis();
-                    }
                     if (activeTab.value === 'attrs') {
                         attrLoad();
                     }
@@ -7129,12 +6287,12 @@
                             break;
                         case 'platform':
                             loadPlatforms();
-                            if (activeTab.value === 'rapis' || activeTab.value === 'keys' || activeTab.value === 'overview') loadRapis();
-                            if (activeTab.value === 'overview') loadKeys();
+                            loadRapis();
                             break;
                         case 'key':
                             loadKeys();
-                            if (activeTab.value === 'rapis' || activeTab.value === 'overview') loadRapis();
+                            loadPlatforms();
+                            loadRapis();
                             break;
                         case 'lapi':
                         case 'lapi-chain':
@@ -7231,8 +6389,8 @@
                     }
                 };
 
-                // 配置总览页内操作：探测平台（/api/probe-keys-models）与直测模型（/api/rapis/test），
-                // 全部在本页完成，不跳转到 Playground 或模型页。
+                // 平台/模型弹窗内操作：探测平台（/api/probe-keys-models）与直测模型（/api/rapis/test），
+                // 全部在弹窗内完成，不跳转到其他页签。
                 const probePlatformInPage = async (plat) => {
                     if (!plat || plat._probing) return;
                     plat._probing = true;
@@ -7298,12 +6456,9 @@
                 };
 
                 // PLATFORM CONFIG CRUD
-                // Keys are managed on the dedicated "密钥管理" tab (openKeysTab jumps
-                // there with a platform filter); this modal no longer fetches or stages keys.
                 const openPlatformModal = (item) => {
                     platformModal.item = item;
                     if (item) {
-                        markEdited('platform', item.id);
                         platformModal.form = {
                             id: item.id,
                             name: item.name,
@@ -7796,7 +6951,6 @@
                 const openRapiModal = (item, presetPlatformId = 0) => {
                     rapiModal.item = item;
                     if (item) {
-                        markEdited('rapi', item.id);
                         rapiModal.form = { ...item };
                         try {
                             rapiModal.headers = item.custom_headers && item.custom_headers !== ''
@@ -7805,7 +6959,7 @@
                         // key_ids is a CSV string on the model; expose as a number array.
                         rapiModal.keyIDs = (item.key_ids || '').split(',').map(s => s.trim()).filter(Boolean).map(Number);
                     } else {
-                        rapiModal.form = { platform_id: presetPlatformId || rapiPlatformFilter.value || platforms.value[0]?.id || '', alias: '', model: '', vendor: '', series: '', version: '', suffix: '', notes: '' };
+                        rapiModal.form = { platform_id: presetPlatformId || platforms.value[0]?.id || '', alias: '', model: '', vendor: '', series: '', version: '', suffix: '', notes: '' };
                         rapiModal.headers = [];
                         rapiModal.keyIDs = [];
                     }
@@ -7850,44 +7004,6 @@
                     if (!r || !r.id) return;
                     endAddChain();
                     showToast('链路已创建', '平台 → 密钥 → 模型 已完成', 'success');
-                };
-
-                // CUSTOM HEADERS MODAL
-                const openHeadersModal = (rapi) => {
-                    headersModal.rapi = rapi;
-                    // Parse existing custom_headers JSON into editable array
-                    try {
-                        headersModal.headers = rapi.custom_headers && rapi.custom_headers !== ''
-                            ? JSON.parse(rapi.custom_headers)
-                            : [];
-                    } catch (_) {
-                        headersModal.headers = [];
-                    }
-                    headersModal.show = true;
-                };
-
-                const closeHeadersModal = () => { headersModal.show = false; };
-
-                const saveHeaders = async () => {
-                    // Filter out rows with empty keys
-                    const rows = headersModal.headers.filter(h => h.key && h.key.trim() !== '');
-                    const headersJSON = JSON.stringify(rows);
-                    try {
-                        const r = await fetch(`/api/rapis/headers?id=${headersModal.rapi.id}`, {
-                            method: 'PUT',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ custom_headers: headersJSON })
-                        });
-                        if (r.ok) {
-                            // Update local rapi object so indicator dot refreshes immediately
-                            headersModal.rapi.custom_headers = headersJSON;
-                            showToast('成功', `已保存 ${rows.length} 条自定义 Header`, 'success');
-                            closeHeadersModal();
-                        } else {
-                            const data = await r.json();
-                            showToast('错误', data.error || '保存失败', 'error');
-                        }
-                    } catch (e) {}
                 };
 
                 const saveRapi = async () => {
@@ -7957,7 +7073,6 @@
                 // LAPI CONFIG CRUD
                 const openLapiModal = (item) => {
                     lapiModal.item = item;
-                    lapiModal.fromRapiId = 0;
                     if (item) {
                         lapiModal.form = { ...item };
                     } else {
@@ -7966,22 +7081,6 @@
                     lapiModal.show = true;
                 };
                 const closeLapiModal = () => { lapiModal.show = false; };
-
-                // 从模型详情新建接口：接口名默认 = 模型统一命名，命名字段一并带入；
-                // 保存后自动把该模型加入新接口的路由链。
-                const openLapiFromRapi = (rapi) => {
-                    lapiModal.item = null;
-                    lapiModal.fromRapiId = rapi.id;
-                    lapiModal.form = {
-                        alias: rapiDisplayName(rapi),
-                        notes: '',
-                        vendor: rapi.vendor || '',
-                        series: rapi.series || '',
-                        version: rapi.version || '',
-                        suffix: rapi.suffix || ''
-                    };
-                    lapiModal.show = true;
-                };
 
                 const saveLapi = async () => {
                     const method = lapiModal.item ? 'PUT' : 'POST';
@@ -7992,25 +7091,7 @@
                             body: JSON.stringify(lapiModal.form)
                         });
                         if (r.ok) {
-                            // 从模型新建：把来源模型自动加入新接口的路由链
-                            if (!lapiModal.item && lapiModal.fromRapiId) {
-                                const created = await r.json().catch(() => null);
-                                if (created && created.id) {
-                                    try {
-                                        await fetch(`/api/lapis/${created.id}/rapis`, {
-                                            method: 'PUT',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify([lapiModal.fromRapiId])
-                                        });
-                                        showToast('成功', '接口已创建，模型已加入路由链', 'success');
-                                    } catch (_) {
-                                        showToast('成功', '接口已创建（自动加入路由链失败，请手动编排）', 'warning');
-                                    }
-                                }
-                            } else {
-                                showToast('成功', '本地接口别名修改完成', 'success');
-                            }
-                            lapiModal.fromRapiId = 0;
+                            showToast('成功', lapiModal.item ? '本地接口修改完成' : '本地接口已创建', 'success');
                             closeLapiModal();
                             refreshAfterSave('lapi');
                         }
@@ -8157,46 +7238,6 @@
                     evt.currentTarget.classList.remove('dragging');
                     cardDrag.value = { type: '', id: -1 };
                     document.querySelectorAll('.drag-over-card').forEach(el => el.classList.remove('drag-over-card'));
-                };
-
-                // ADD-TO-LAPI MODAL
-                const openAddToLapiModal = (rapi) => {
-                    addToLapiModal.rapi = rapi;
-                    addToLapiModal.selectedLapiId = null;
-                    addToLapiModal.show = true;
-                };
-                const closeAddToLapiModal = () => { addToLapiModal.show = false; };
-
-                const confirmAddToLapi = async () => {
-                    const lapiId = addToLapiModal.selectedLapiId;
-                    if (!lapiId) return;
-                    // Find current chain for the selected LAPI
-                    const targetLapi = lapis.value.find(l => l.id === lapiId);
-                    const currentIds = (targetLapi?._rapis || []).map(r => r.id);
-                    if (currentIds.includes(addToLapiModal.rapi.id)) {
-                        showToast('无需操作', '该模型已在此 LAPI 路由链中', 'warning');
-                        closeAddToLapiModal();
-                        return;
-                    }
-                    const newIds = [...currentIds, addToLapiModal.rapi.id];
-                    try {
-                        const r = await fetch(`/api/lapis/${lapiId}/rapis`, {
-                            method: 'PUT',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(newIds)
-                        });
-                        if (r.ok) {
-                            const targetAlias = targetLapi?.alias || String(lapiId);
-                            showToast('成功', `模型 ${addToLapiModal.rapi.alias} 已追加到 ${targetAlias}`, 'success');
-                            closeAddToLapiModal();
-                            refreshAfterSave('lapi-chain');
-                        } else {
-                            const err = await r.json().catch(() => ({}));
-                            showToast('追加失败', err.error || '服务器返回错误', 'error');
-                        }
-                    } catch (e) {
-                        showToast('追加失败', '网络请求失败', 'error');
-                    }
                 };
 
                 const saveLapiRoutes = async () => {
@@ -9158,7 +8199,7 @@
                 };
 
                 const getPlatformRapiCount = (platformID) => {
-                    return rapis.value.filter(r => r.platform_id === platformID).length;
+                    return rapis.value.filter(r => Number(r.platform_id) === Number(platformID)).length;
                 };
 
                 const formatTime = (tsStr) => {
@@ -9358,8 +8399,6 @@
                     
                     // Search/Filter v-models
                     platformSearchQuery,
-                    overviewSearchQuery,
-                    rapiSearchQuery,
                     lapiSearchQuery,
                     lapiRouteSearch,
                     importSearchQuery,
@@ -9368,28 +8407,23 @@
                      logLevel, logLevels, loadLogLevel, setLogLevel,
 
                     // Computes
-                    filteredPlatforms, sortedPlatforms,
-                    overviewPlatforms, overviewKeys, overviewModels,
-                    isNewItem, markEdited,
+                    filteredPlatforms, sortedPlatforms, platNoModel,
                     probePlatformInPage, testRapiInPage,
-                    filteredRapis, sortedRapis,
                     filteredLapis, sortedLapis,
                     filteredLogs,
                     unselectedRapisForLapi,
                     sortedUnselectedRapis,
-                    addToLapiSortedLapis,
 
                     // Detail view (详情页)
                     detail, openDetail, closeDetail,
-                    platformDetail, keyDetail, rapiDetail, lapiDetail,
+                    platformDetail, lapiDetail,
                     computeModelName, rapiDisplayName, rapiLogKey, lapisForRapi,
-                    rapiPlatformFilter, openPlatformModelsTab,
 
                     // Fixed top bar: unread / search / keys / add chain / update
                     appVersion, unread, totalUnread, unreadItems, unreadCounts, unreadPanelOpen, unreadGrouped, markMenuRead, markAllRead, markItemRead, openUnreadItem, unreadDotColor, unreadTitleColor, unreadTime, unreadRelTime, unreadFullTime,
                     updateInfo, updatePanelOpen, toggleUpdatePanel, checkUpdate, confirmApplyUpdate, formatUpdateTime,
                     globalSearchQuery, globalSearchCandidates, showSearchResults, searchSelection, onGlobalSearchInput, onSearchBlur, moveSearchSelection, chooseSearchResult, clearGlobalSearch, searchMenuLabel, searchMenuStyle,
-                    keysList, keysSearchQuery, filteredKeys, sortedKeys, keyPlatformFilter, loadKeys, keyHealthLabel, keyCooldownTitle, keyCooldownRemaining, probeKeyFlat, discoverKeyModels, toggleKeyFlat, deleteKeyFlat, keyModal, openKeyModal, closeKeyModal, saveKeyModal, openKeysTab, jumpToPlatform,
+                    keysList, loadKeys, keyHealthLabel, probeKeyFlat, toggleKeyFlat, deleteKeyFlat, keyModal, openKeyModal, closeKeyModal, saveKeyModal, jumpToPlatform,
                     
                     // Log selection
                     selectedLog,
@@ -9455,7 +8489,6 @@
                     isSoleKeyFor, chainIssues, platKeyAlerts,
                     // key×model capability blacklist
                     keyModelBlock, blockedKeysForRapi, unblockKeyModel, keyBadgeStyleFor, keyBadgeTitleFor, poolOverflow,
-                    headersModal, openHeadersModal, closeHeadersModal, saveHeaders,
                     importWizard, closeImportWizard, importSelectedModels, quickDiscoverAndTest, addManualModel, removeManualSession, deleteManualExisting,
                     importToAdd, importToRemove, wizardSections, selectAllFiltered, clearSelection, wizardCollapsed, toggleSection, bindKeyToModelPool, poolJoinState,
                     lapiRoutesModal, editLapiRoutes, closeLapiRoutesModal, moveRouteUp, moveRouteDown, removeRoute, addRouteToChain, quickAddToChain, saveLapiRoutes,
@@ -9468,8 +8501,7 @@
                     lapiNodesModal, openLapiNodes, closeLapiNodesModal, addChainNode, removeChainNode, moveChainNodeUp, moveChainNodeDown, saveLapiNodes, chainNodeLabel, chainNodeKindLabel,
                     onChainDragStart, onChainDragOver, onChainDragLeave, onChainDrop, onChainDragEnd,
                     onCardDragStart, onCardDragOver, onCardDragLeave, onCardDrop, onCardDragEnd,
-                    addToLapiModal, openAddToLapiModal, closeAddToLapiModal, confirmAddToLapi,
-                    lapiModal, openLapiModal, closeLapiModal, openLapiFromRapi, saveLapi, deleteLapi, toggleLapi,
+                    lapiModal, openLapiModal, closeLapiModal, saveLapi, deleteLapi, toggleLapi,
                     deleteConfirm, openDeleteConfirm, closeDeleteConfirm, confirmDelete, testConfirmModel,
                     
                     // Playground
