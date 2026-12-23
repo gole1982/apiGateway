@@ -269,6 +269,19 @@ func truncateBody(b []byte) string {
 	return string(b[:max]) + "…"
 }
 
+// defaultFormatsJSON 把中心里缺失（NULL / 空串 / "[]"）的 supported_formats
+// 归一为默认的 ["openai"]：与本地 db 的 CreatePlatform/UpdatePlatform 兜底、
+// 面板「不勾选则按默认 OpenAI 处理」的提示一致。
+// 中心列可为空且有存量 NULL 行（书生端砚、魔豆曾中招）：不归一的话面板协议
+// 列显示成「—」（平台“没有协议”），网关也拿不到平台级权威口径。
+func defaultFormatsJSON(v string) string {
+	s := strings.TrimSpace(v)
+	if s == "" || s == "[]" {
+		return `["openai"]`
+	}
+	return s
+}
+
 // ---------------------------------------------------------------------------
 // platform
 // ---------------------------------------------------------------------------
@@ -284,6 +297,7 @@ func (s *Store) GetPlatforms() ([]models.Platform, error) {
 		// 缺省置 true，否则零值 false 会让面板把所有启用平台误显为「失效」；
 		// 真实健康态由面板展示层另读本地镜像（同 rapiToWithPlatform 的取舍）。
 		rows[i].Available = true
+		rows[i].SupportedFormats = defaultFormatsJSON(rows[i].SupportedFormats)
 	}
 	return rows, nil
 }
@@ -300,6 +314,7 @@ func (s *Store) GetPlatformByID(id int64) (*models.Platform, error) {
 	rows[0].Token = s.dec(rows[0].Token)
 	// 同 GetPlatforms：中心无 available 列，缺省 true 防误判「失效」。
 	rows[0].Available = true
+	rows[0].SupportedFormats = defaultFormatsJSON(rows[0].SupportedFormats)
 	return &rows[0], nil
 }
 
@@ -309,7 +324,7 @@ func platRow(p *models.Platform) map[string]any {
 		"token":            p.Token, // 调用方已 enc
 		"last_token_fetch": timePtr(p.LastTokenFetch),
 		"enabled":          p.Enabled, "notes": p.Notes,
-		"supported_formats": p.SupportedFormats, "format_endpoints": p.FormatEndpoints,
+		"supported_formats": defaultFormatsJSON(p.SupportedFormats), "format_endpoints": p.FormatEndpoints,
 		"custom_headers": p.CustomHeaders,
 		"login_account":  p.LoginAccount,
 		"updated_at":     nowPtr(), // sort_order 只经 SetPlatformSortOrder 改，模型无此字段
@@ -356,6 +371,7 @@ func (s *Store) SetPlatformSortOrder(ids []int64) error {
 }
 
 func (s *Store) UpdatePlatformFormats(platformID int64, formatsJSON string, propagateToRAPIs bool, formatEndpointsJSON string) error {
+	formatsJSON = defaultFormatsJSON(formatsJSON)
 	patch := map[string]any{"supported_formats": formatsJSON, "updated_at": nowPtr()}
 	if formatEndpointsJSON != "" || true { // 本地列 NOT NULL DEFAULT ''，空串也显式写
 		patch["format_endpoints"] = formatEndpointsJSON
@@ -364,7 +380,10 @@ func (s *Store) UpdatePlatformFormats(platformID int64, formatsJSON string, prop
 		return err
 	}
 	if propagateToRAPIs {
-		q := tblRAPI + "?platform_id=eq." + strconv.FormatInt(platformID, 10)
+		// 过滤器只写 query 串（platform_id=eq.X）；call() 自己拼 "/rest/v1/<table>?<query>"。
+		// 旧写法把 table 也拼进了 query（"rapi?platform_id=..."），PostgREST
+		// 解析成列 rapi.rapi 不存在 → 400：面板固定协议后的子模型传播从来没生效过。
+		q := "platform_id=eq." + strconv.FormatInt(platformID, 10)
 		if err := s.call(http.MethodPatch, tblRAPI, q,
 			map[string]any{"supported_formats": formatsJSON, "updated_at": nowPtr()}, nil); err != nil {
 			return err
@@ -864,7 +883,7 @@ func rapiToWithPlatform(r models.RAPI) models.RAPIWithPlatform {
 		BaseCost: r.BaseCost, HighCost: r.HighCost,
 		RPMLimit: r.RPMLimit, RPHLimit: r.RPHLimit, RPDLimit: r.RPDLimit,
 		TPMLimit: r.TPMLimit, TPHLimit: r.TPHLimit, TPDLimit: r.TPDLimit,
-		SupportedFormats: r.SupportedFormats, TimePeriodRules: r.TimePeriodRules,
+		SupportedFormats: defaultFormatsJSON(r.SupportedFormats), TimePeriodRules: r.TimePeriodRules,
 		CustomHeaders: r.CustomHeaders, KeyIDs: r.KeyIDs, Source: r.Source,
 		MUID:      r.MUID,
 		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
@@ -949,7 +968,7 @@ func rapiRow(r *models.RAPI) map[string]any {
 		"enabled": r.Enabled, "base_cost": r.BaseCost, "high_cost": r.HighCost,
 		"rpm_limit": r.RPMLimit, "rph_limit": r.RPHLimit, "rpd_limit": r.RPDLimit,
 		"tpm_limit": r.TPMLimit, "tph_limit": r.TPHLimit, "tpd_limit": r.TPDLimit,
-		"time_period_rules": r.TimePeriodRules, "supported_formats": r.SupportedFormats,
+		"time_period_rules": r.TimePeriodRules, "supported_formats": defaultFormatsJSON(r.SupportedFormats),
 		"custom_headers": r.CustomHeaders, "source": r.Source,
 		"vendor": r.Vendor, "series": r.Series, "model_name": r.ModelName,
 		"version": r.Version, "suffix": r.Suffix, "notes": r.Notes,
