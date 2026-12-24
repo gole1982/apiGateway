@@ -3295,7 +3295,7 @@
                                 <span class="toolbar__hint toolbar__end">{{ playground.targetKind === 'rapi' ? '直测上游 · 平台 + Key + 模型配对' : '本地网关 · 接口路由链' }}</span>
                             </div>
                             <div class="pg-composer-main">
-                                <textarea v-model="playground.draft" rows="2" placeholder="输入消息，Enter 发送，Shift+Enter 换行" @keydown.enter.exact.prevent="pgSendChat"></textarea>
+                                <textarea ref="pgDraftEl" v-model="playground.draft" rows="2" placeholder="输入消息，Enter 发送，Shift+Enter 换行" @keydown.enter.exact.prevent="pgSendChat"></textarea>
                                 <button class="btn btn-primary" :disabled="playground.sending || !playground.draft.trim()" @click="pgSendChat">{{ playground.sending ? '发送中…' : '发送' }}</button>
                             </div>
                         </div>
@@ -3313,6 +3313,12 @@
                         </details>
                         <button class="btn btn-secondary btn-sm" @click="playground.messages.push({ role: 'user', content: '' })">+ 添加一轮</button>
                         <button class="btn btn-secondary btn-sm" @click="pgClearChat">清空对话</button>
+                        <span style="display:inline-flex;align-items:center;gap:6px;">
+                            <span class="u-muted-sm">能力评估提示词：</span>
+                            <button v-for="p in pgEvalPrompts" :key="'pgpn-'+p.key" type="button" class="btn btn-secondary btn-sm"
+                                    :title="p.hint + ' · 点击填入输入框，直接发送即可'"
+                                    @click="pgUseEvalPrompt(p)">{{ p.label }}</button>
+                        </span>
                         <span v-if="playground.responseNote" class="toolbar__hint toolbar__end">{{ playground.responseNote }}</span>
                     </div>
                 </div>
@@ -3412,18 +3418,46 @@
                             </small>
                         </div>
 
-                        <!-- ═══ 访问协议（可多选）═══ -->
+                        <!-- ═══ 访问协议（先由系统探测范围，再在范围内选择）═══ -->
                         <div class="form-group" style="margin-top:14px;">
-                            <label style="margin:0 0 6px 0;display:block;">访问协议（可多选）</label>
-                            <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;">
-                                <label class="checkbox-container" v-for="f in fmtOptions" :key="'pf-'+f.value" style="margin:0;">
-                                    <input type="checkbox" :value="f.value" v-model="platformModal.formats">
-                                    <span>{{ f.label }}</span>
-                                </label>
+                            <div style="display:flex;align-items:center;justify-content:space-between;margin:0 0 6px 0;">
+                                <label style="margin:0;">访问协议</label>
+                                <button v-if="platformModal.item" type="button" class="btn btn-secondary btn-sm"
+                                        :disabled="platformModal.probe.loading"
+                                        @click="probePlatformFormats(true)"
+                                        title="用平台当前密钥与模型重新探测上游实际支持的协议">
+                                    {{ platformModal.probe.loading ? '探测中…' : '重新探测' }}
+                                </button>
                             </div>
-                            <small style="color:var(--text-muted);font-size:0.77rem;margin-top:5px;display:block;">
-                                网关只会用勾选的协议访问该平台；不勾选则按探测结果或默认 OpenAI 处理
-                            </small>
+                            <template v-if="!platformModal.item">
+                                <div style="font-size:0.8rem;color:var(--text-muted);">
+                                    协议范围由系统探测：保存平台并配置密钥、模型后自动探测上游实际支持的协议，再回到这里在探测结果中选择。
+                                </div>
+                            </template>
+                            <template v-else>
+                                <div v-if="platformModal.probe.loading" style="font-size:0.82rem;color:var(--color-primary);">
+                                    正在探测上游实际支持的协议范围…
+                                </div>
+                                <div v-else-if="platformModal.probe.error" style="font-size:0.82rem;color:var(--color-danger);">
+                                    探测失败：{{ platformModal.probe.error }}<br>
+                                    <span style="color:var(--text-muted);">当前保留已保存的选择：{{ (platformModal.formats || []).map(fmtLabel).join('、') || '—' }}，可修正配置后点「重新探测」。</span>
+                                </div>
+                                <template v-else-if="platformModal.probe.done">
+                                    <div v-if="platformModal.probe.supported.length" style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;">
+                                        <label class="checkbox-container" v-for="f in fmtOptions.filter(o => platformModal.probe.supported.includes(o.value))" :key="'pf-'+f.value" style="margin:0;">
+                                            <input type="checkbox" :value="f.value" v-model="platformModal.formats">
+                                            <span>{{ f.label }}</span>
+                                        </label>
+                                    </div>
+                                    <div v-else style="font-size:0.82rem;color:var(--color-danger);">
+                                        探测未发现该平台支持任何协议（当前保留已保存的选择：{{ (platformModal.formats || []).map(fmtLabel).join('、') || '—' }}）。
+                                    </div>
+                                    <small style="color:var(--text-muted);font-size:0.77rem;margin-top:5px;display:block;">
+                                        系统已探测（模型 {{ platformModal.probe.model }}）：仅可选择探测通过的协议<span v-if="platformModal.probe.results.filter(r => !r.supported).length">；未通过：<span v-for="r in platformModal.probe.results.filter(r => !r.supported)" :key="'pfx-'+r.format">{{ fmtLabel(r.format) }} ✗{{ r.reason ? '（' + r.reason + '）' : '' }} </span></span>
+                                    </small>
+                                </template>
+                                <div v-else style="font-size:0.82rem;color:var(--text-muted);">尚未探测，点击右上角「重新探测」。</div>
+                            </template>
                         </div>
 
                         <!-- ═══ 平台账号区 ═══ -->
@@ -3500,11 +3534,16 @@
                         <div class="form-control-row">
                             <div class="form-group">
                                 <label>资费类型</label>
-                                <button type="button" class="plat-toggle" :class="keyModal.form.is_free ? 'on' : 'off'"
-                                        @click="keyModal.form.is_free = !keyModal.form.is_free">
-                                    <span class="plat-toggle-dot"></span>
-                                    {{ keyModal.form.is_free ? '免费' : '付费' }}
-                                </button>
+                                <div style="display:flex;align-items:center;gap:18px;min-height:34px;">
+                                    <label class="checkbox-container" style="margin:0;">
+                                        <input type="radio" name="key-tariff" :value="true" v-model="keyModal.form.is_free">
+                                        <span>免费</span>
+                                    </label>
+                                    <label class="checkbox-container" style="margin:0;">
+                                        <input type="radio" name="key-tariff" :value="false" v-model="keyModal.form.is_free">
+                                        <span>付费</span>
+                                    </label>
+                                </div>
                             </div>
                             <div class="form-group">
                                 <label>有效期</label>
@@ -4641,6 +4680,8 @@
                     form: { name: '', base_url: '', notes: '', login_account: '' },
                     formats: [],      // selected access protocols (openai / anthropic / gemini / openai_responses)
                     headers: [],      // platform-level custom headers staging list
+                    // 协议探测结果：面板只展示探测通过、可供用户选择的协议范围。
+                    probe: { loading: false, done: false, error: '', model: '', results: [], supported: [] },
                 });
                 // Protocol choices offered in the platform form. Keys match the
                 // backend apiformat values; fmt-* CSS classes color the badges.
@@ -6458,6 +6499,7 @@
                 // PLATFORM CONFIG CRUD
                 const openPlatformModal = (item) => {
                     platformModal.item = item;
+                    platformModal.probe = { loading: false, done: false, error: '', model: '', results: [], supported: [] };
                     if (item) {
                         platformModal.form = {
                             id: item.id,
@@ -6486,6 +6528,54 @@
                         platformModal.headers = [];
                     }
                     platformModal.show = true;
+                    // 已有平台：先探测上游真实支持的协议范围，再在结果里让用户选。
+                    if (item && item.id) probePlatformFormats(false);
+                };
+
+                // 探测平台支持的协议范围（只用于填写可选范围，不改用户已保存的选择）。
+                const probePlatformFormats = async (manual = false) => {
+                    const item = platformModal.item;
+                    if (!item || !item.id) return;
+                    platformModal.probe.loading = true;
+                    platformModal.probe.error = '';
+                    try {
+                        const r = await fetch('/api/platforms/probe-formats', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                id: item.id,
+                                base_url: (platformModal.form.base_url || '').trim(),
+                            }),
+                        });
+                        const data = await r.json().catch(() => ({}));
+                        if (!r.ok) throw new Error(data.error || `探测失败（${r.status}）`);
+                        if (!platformModal.show || !platformModal.item || platformModal.item.id !== item.id) return;
+                        const supported = (data.formats || []).map(String);
+                        platformModal.probe = {
+                            loading: false,
+                            done: true,
+                            error: '',
+                            model: data.model || '',
+                            results: data.results || [],
+                            supported,
+                        };
+                        if (supported.length) {
+                            // 已保存的选择若在探测范围内则保留，否则直接采用探测结果。
+                            const kept = (platformModal.formats || []).filter(f => supported.includes(f));
+                            platformModal.formats = kept.length ? kept : supported.slice();
+                        }
+                        if (manual) {
+                            showToast('探测完成',
+                                '平台支持协议：' + (supported.length ? supported.map(fmtLabel).join('、') : '无'),
+                                supported.length ? 'success' : 'warning');
+                        }
+                    } catch (e) {
+                        if (!platformModal.show || !platformModal.item || platformModal.item.id !== item.id) return;
+                        platformModal.probe = {
+                            loading: false, done: false, error: (e && e.message) || String(e),
+                            model: '', results: [], supported: [],
+                        };
+                    }
                 };
 
                 const closePlatformModal = () => {
@@ -8007,6 +8097,36 @@
                 };
 
                 // 对话标签：输入框内容作为一条 user 消息加入上下文，再发送。
+                const pgDraftEl = ref(null);
+                // 3 组能力评估提示词：点击填入输入框，可直接发送评估模型能力。
+                const pgEvalPrompts = [
+                    {
+                        key: 'follow',
+                        label: '指令遵循',
+                        hint: '结构化输出 + 格式约束',
+                        text: '请阅读下面的客户反馈，并按指定格式输出。\n\n客户反馈：\n“昨天下的单，物流显示已经签收，但我根本没收到包裹；联系客服等了两个小时才有人回复，最后还让我自己去找快递员。价格倒是不错，可是这种服务体验真的让人很难再下单了。”\n\n要求：\n1. 只输出一个 JSON 对象，不要 Markdown 代码块，也不要任何解释或多余字符；\n2. 字段：sentiment（只能是 正面/中性/负面 之一）、category（只能是 物流/质量/客服/价格 之一）、summary（不超过 20 个汉字）、action（不超过 10 个汉字）；\n3. 所有字段都必须出现。',
+                    },
+                    {
+                        key: 'reason',
+                        label: '逻辑推理',
+                        hint: '多步数学应用题',
+                        text: '甲、乙两地相距 360 公里，一辆客车和一辆货车分别从两地同时出发相向而行。客车速度为 60 公里/小时，货车速度为 40 公里/小时。出发 1 小时后，客车因故障停车修理 30 分钟，之后按原速继续行驶；货车全程未停。问：两车相遇时，客车距离甲地多少公里？\n\n请先分步推理，再在最后单独一行写出最终答案（格式：答案：xxx 公里）。',
+                    },
+                    {
+                        key: 'code',
+                        label: '代码生成',
+                        hint: '边界条件 + 测试用例',
+                        text: '用 Python 编写函数 merge_intervals(intervals)，合并所有重叠或相邻的闭区间，返回按起点升序排列的新列表。\n\n要求：\n1. 不修改传入的列表及其中的区间；\n2. 输入为空列表时返回空列表；\n3. 相邻区间（如 [1, 2] 与 [2, 3]）也要合并为 [1, 3]；\n4. 给出的实现需包含时间/空间复杂度注释，并附 3 组覆盖上述情况的测试用例。\n\n只输出代码与测试用例，不要额外解释。',
+                    },
+                ];
+                const pgUseEvalPrompt = (p) => {
+                    if (!p) return;
+                    playground.draft = p.text;
+                    nextTick(() => {
+                        const el = pgDraftEl.value;
+                        if (el && el.focus) el.focus();
+                    });
+                };
                 const pgSendChat = async () => {
                     const text = (playground.draft || '').trim();
                     if (!text || playground.sending) return;
@@ -8040,7 +8160,7 @@
                 };
 
                 // 模型详情「测试」→ Playground：预选平台 / 一把可用 Key / 刚点的模型，
-                // 并填入轻量 ping 报文，落地即可发送（旧的独立直测窗口已移除）。
+                // 落地即可开始输入（不再预填 ping，避免多余消息）。
                 const testRapiInPlayground = (rapi, keyIdOverride) => {
                     if (!rapi) return;
                     const pid = String(rapi.platform_id);
@@ -8055,7 +8175,7 @@
                     playground.pickStep = 1;
                     playground.keyPicked = true;
                     playground.mode = 'chat';
-                    playground.messages = [{ role: 'user', content: 'ping' }];
+                    playground.messages = [];
                     playground.draft = '';
                     // 这里曾经写死 16 —— 对推理模型来说 16 token 全被 reasoning_content
                     // 吃掉，正文一个字都出不来（finish_reason=length），界面只能看到
@@ -8479,7 +8599,7 @@
                     maskToken, formatKeyExpiry, isKeyExpired,
                     copyToken,
                     copyKeyToken,
-                    platformModal, openPlatformModal, closePlatformModal, savePlatform, deletePlatform, togglePlatform, restorePlatform, fetchPlatformModels,
+                    platformModal, openPlatformModal, closePlatformModal, probePlatformFormats, savePlatform, deletePlatform, togglePlatform, restorePlatform, fetchPlatformModels,
                     fmtOptions, fmtLabel, fmtGlyph,
                     rapiModal, openRapiModal, closeRapiModal, saveRapi, deleteRapi, toggleRapi, restoreRapi,
                     testRapiInPlayground,
@@ -8506,6 +8626,7 @@
                     
                     // Playground
                     playground, pgKeys, pgRapis, pgSwitchMode, pgSend, pgSendChat, pgClearChat, testResendRequest,
+                    pgEvalPrompts, pgUseEvalPrompt, pgDraftEl,
                     pgTargetSummary, pgTogglePicker, pgSetTargetKind, pgPickPlatform, pgPickKey, pgPickRapi, pgPickLapi,
                     pgPickerHits, pgPickHit, pgPlatformListEl,
                     pgStreamEl, pgHasReply, pgReplyHtml, pgEmptyReplyNote,

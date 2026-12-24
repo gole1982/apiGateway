@@ -1965,6 +1965,111 @@ func createWebHandler() http.Handler {
 		})
 	})
 
+	// Probe platform formats: POST /api/platforms/probe-formats {id, base_url?}
+	//
+	// 面板在让用户勾选协议之前，先用平台当前密钥/模型探测上游真实支持的协议
+	// 范围：只把探测通过的协议交给用户选择，避免"勾了什么不代表平台支持什么"。
+	// 探测结果里的端点 URL 会顺手记进 format_endpoints（仅当探测用的 base_url
+	// 与库中一致，防止把未保存地址的探测结果写进库）。
+	mux.HandleFunc("/api/platforms/probe-formats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, 405)
+			return
+		}
+		var req struct {
+			ID      int64  `json:"id"`
+			BaseURL string `json:"base_url"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, `{"error":"invalid json"}`, 400)
+			return
+		}
+		if req.ID == 0 {
+			writeJSONError(w, 400, fmt.Errorf("缺少平台 id"))
+			return
+		}
+		platform, err := store.A().GetPlatformByID(req.ID)
+		if err != nil || platform == nil {
+			writeJSONError(w, 404, fmt.Errorf("平台不存在"))
+			return
+		}
+		baseURL := strings.TrimSpace(req.BaseURL)
+		if baseURL == "" {
+			baseURL = platform.BaseURL
+		}
+		token := strings.TrimSpace(platformKeyToken(platform.ID, platform.Token))
+		if token == "" {
+			writeJSONError(w, 400, fmt.Errorf("平台没有可用密钥，无法探测协议"))
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+
+		// 探测需要一个模型名：优先用平台下已有模型，没有就从 /v1/models 取第一个。
+		model := ""
+		if rapis, err := store.A().GetRAPIsByPlatform(platform.ID); err == nil {
+			for _, ra := range rapis {
+				if m := strings.TrimSpace(ra.Model); m != "" {
+					model = m
+					break
+				}
+			}
+		}
+		if model == "" {
+			names, _, derr := discoverUpstreamModels(ctx, baseURL, token)
+			if derr != nil {
+				writeJSONError(w, 400, fmt.Errorf("平台暂无可探测的模型，拉取模型列表也失败：%v", derr))
+				return
+			}
+			if len(names) == 0 {
+				writeJSONError(w, 400, fmt.Errorf("平台暂无可探测的模型（模型列表为空），无法探测协议"))
+				return
+			}
+			sort.Strings(names)
+			model = names[0]
+		}
+
+		results := apiformat.DetectFormats(ctx, baseURL, model, token, nil)
+		byFormat := make(map[apiformat.APIFormat]apiformat.DetectResult, len(results))
+		for _, res := range results {
+			byFormat[res.Format] = res
+		}
+		// 按 AllFormats 顺序输出，探测并发返回的顺序不稳定。
+		supported := make([]apiformat.APIFormat, 0, len(results))
+		endpoints := make(map[string]string, len(results))
+		for _, f := range apiformat.AllFormats() {
+			if res, ok := byFormat[f]; ok && res.Supported {
+				supported = append(supported, f)
+				if res.URL != "" {
+					endpoints[string(f)] = res.URL
+				}
+			}
+		}
+		// 只记录探测端点，不改用户已选的 supported_formats：
+		// 选择权在面板勾选（保存时提交），这里写的是"探测证明了哪些 URL 可用"。
+		if baseURL == platform.BaseURL && len(endpoints) > 0 {
+			if b, merr := json.Marshal(endpoints); merr == nil && string(b) != platform.FormatEndpoints {
+				existing := strings.TrimSpace(platform.SupportedFormats)
+				if existing == "" {
+					existing = `["openai"]`
+				}
+				if uerr := store.A().UpdatePlatformFormats(platform.ID, existing, false, string(b)); uerr != nil {
+					logger.DefaultConsole().Warn("service", "[PROBE] persist format endpoints failed",
+						"platform_id", platform.ID, "error", uerr.Error())
+				}
+			}
+		}
+		logger.DefaultConsole().Info("service", "[PROBE] platform formats probed",
+			"platform_id", platform.ID, "model", model, "formats", fmt.Sprint(supported))
+		json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"model":   model,
+			"formats": supported,
+			"results": results,
+		})
+	})
+
 	// Platform endpoints
 	mux.HandleFunc("/api/platforms", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
