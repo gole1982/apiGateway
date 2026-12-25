@@ -6525,6 +6525,14 @@
                         loadLogs();
                         loadSystemLogs();
                     }
+                    // 训练场：模型模式要平台 / 模型 / Key，接口模式要接口列表。
+                    // 这三样此前只在各自标签页加载，从没进过训练场就切过来时
+                    // 接口列是空的（显示「暂无接口」）—— 这里补齐。
+                    if (activeTab.value === 'playground') {
+                        loadPlatforms();
+                        loadRapis();
+                        loadLapis();
+                    }
                     if (activeTab.value === 'sbconfig') {
                         fetchSBConfig();
                         fetchSyncCenter();
