@@ -32,6 +32,13 @@ import (
 	"gateway/internal/supabase"
 )
 
+// platformWithObfuscate 是平台列表的响应形状：平台本体 + 多 Key 指纹混淆开关。
+// 开关存在 settings 表（按 base_url），不占 platform 列，因此单独附上。
+type platformWithObfuscate struct {
+	models.Platform
+	Obfuscate bool `json:"obfuscate"`
+}
+
 // ============ Security / Input Validation ============
 
 // reUnsafeName rejects anything other than printable non-control ASCII and common Unicode.
@@ -1479,6 +1486,67 @@ func createWebHandler() http.Handler {
 		})
 	})
 
+	// 多 Key 指纹混淆开关：POST /api/platforms/obfuscate {base_url, enabled}
+	// 开关按平台 base_url 存在 settings 表（不新增列、不动 bundle 契约）。
+	mux.HandleFunc("/api/platforms/obfuscate", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, 405)
+			return
+		}
+		var req struct {
+			BaseURL string `json:"base_url"`
+			Enabled bool   `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, 400, fmt.Errorf("invalid json"))
+			return
+		}
+		baseURL := strings.TrimSpace(req.BaseURL)
+		if baseURL == "" {
+			writeJSONError(w, 400, fmt.Errorf("base_url 不能为空"))
+			return
+		}
+		val := ""
+		if req.Enabled {
+			val = "1"
+		}
+		if err := db.Get().SetSetting(gateway.ObfuscateSettingKey(baseURL), val); err != nil {
+			writeJSONError(w, 500, err)
+			return
+		}
+		gateway.InvalidateObfuscateCache(baseURL)
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obfuscate": req.Enabled})
+	})
+
+	// Harness（训练场）：最基本的 agent 循环。模型可调用工具（列目录 / 读文件 /
+	// 写文件 / 运行命令），服务端执行工具并把结果回填进上下文，直到模型给出
+	// 最终回答或步数用尽。循环跑在服务端（工具操作的是网关所在机器），面板通过
+	// SSE 事件流实时看到每一步。
+	mux.HandleFunc("/api/harness/run", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, 405)
+			return
+		}
+		var req harnessRunRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, 400, fmt.Errorf("invalid json"))
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSONError(w, 500, fmt.Errorf("当前连接不支持流式输出"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		sse := &sseStream{w: w, f: flusher}
+		runHarness(r.Context(), req, sse.event)
+	})
+
 	// Key×model capability block management (the platform revoked a key's access
 	// to a model). GET lists all blocks; DELETE removes one (operator cleared it
 	// or the platform re-granted access) and re-probes the model.
@@ -2086,7 +2154,16 @@ func createWebHandler() http.Handler {
 			for i := range platforms {
 				platforms[i].Token = redactToken(platforms[i].Token)
 			}
-			data, _ := json.Marshal(platforms)
+			// 多 Key 指纹混淆开关按平台 base_url 存在 settings 表里（不新增列，
+			// 避免动 bundle 契约）；这里把它附在平台对象上，面板直接读。
+			out := make([]platformWithObfuscate, 0, len(platforms))
+			for i := range platforms {
+				out = append(out, platformWithObfuscate{
+					Platform:  platforms[i],
+					Obfuscate: gateway.ObfuscateEnabled(db.Get(), platforms[i].BaseURL),
+				})
+			}
+			data, _ := json.Marshal(out)
 			w.Write(data)
 
 		case http.MethodPost:

@@ -1724,6 +1724,14 @@ func (g *ProxyGateway) doUpstreamRequest(ctx context.Context, rapi models.RAPIWi
 		upstreamReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 	}
 
+	// 多 Key 轮转指纹混淆：平台开启后，每把 Key 按自身身份稳定派生一套浏览器
+	// 指纹头（UA / sec-ch-ua / 语言偏好等），同一 Key 每次一致、不同 Key 互不
+	// 相同。只覆盖浏览器特征头，不碰鉴权头与 Content-Type；自定义头在下面
+	// 应用，因此运营者显式配置的头始终优先。
+	if obfuscationEnabled(g.db, rapi.BaseURL) {
+		applyFingerprintHeaders(func(k, v string) { upstreamReq.Header.Set(k, v) }, rapi.BaseURL, token)
+	}
+
 	// Apply custom headers: platform-level first, then RAPI-level (RAPI can override platform).
 	for _, src := range []string{rapi.PlatformCustomHeaders, rapi.CustomHeaders} {
 		if src == "" {

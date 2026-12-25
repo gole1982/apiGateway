@@ -1841,6 +1841,19 @@
         .pgm-code pre { margin: 0; padding: 12px; overflow-x: auto; }
         .pgm-code code { background: none; padding: 0; color: #cbd5e1; font-size: 0.86em; line-height: 1.62; }
 
+        /* Harness 工具调用块 */
+        .pgm-tool-call { margin: 0 0 10px; border-radius: 10px; overflow: hidden; border: 1px solid rgba(255, 255, 255, 0.08); background: #070b18; }
+        .pgm-tool-args {
+            padding: 5px 10px; font-family: var(--font-mono); font-size: var(--fs-caption);
+            color: var(--text-secondary); background: rgba(255, 255, 255, 0.03);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.06); word-break: break-all;
+        }
+        .pgm-tool-result {
+            margin: 0; padding: 10px 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+            font-family: var(--font-mono); font-size: 0.8rem; line-height: 1.6; color: #cbd5e1;
+            max-height: 320px;
+        }
+
         /* 推理内容（reasoning_content）折叠块 */
         .pgm-reason { margin: 0 0 12px; border-radius: 10px; border: 1px dashed rgba(168, 85, 247, 0.28); background: rgba(168, 85, 247, 0.05); overflow: hidden; }
         .pgm-reason > summary {
@@ -3133,6 +3146,7 @@
             <div v-if="activeTab === 'playground'" class="tab-pane tab-pane--playground">
                 <!-- 形态标签 + 测试内容（原顶部「发送通道」并入这里成为选项之一） -->
                 <div class="pg-mode-tabs pg-main-tabs">
+                    <button type="button" class="pg-mode-tab" :class="{ active: playground.mode === 'harness' }" @click="pgSwitchMode('harness')">🤖 Harness</button>
                     <button type="button" class="pg-mode-tab" :class="{ active: playground.mode === 'chat' }" @click="pgSwitchMode('chat')">💬 对话</button>
                     <button type="button" class="pg-mode-tab" :class="{ active: playground.mode === 'raw' }" @click="pgSwitchMode('raw')">📝 报文</button>
                     <span class="pg-kind-chips toolbar__end">
@@ -3141,6 +3155,178 @@
                         <span class="chip" :class="{ active: playground.targetKind === 'lapi' }" @click="pgSetTargetKind('lapi')"
                               title="走本地网关：验证接口路由链与故障转移">接口</span>
                     </span>
+                </div>
+
+                <!-- Harness 标签：最基本的 agent 循环（模型调用工具 → 执行 → 回填 → 继续） -->
+                <div v-if="playground.mode === 'harness'" class="pg-chat">
+                    <div class="pg-chat-stream" ref="pgStreamEl" @click="pgOnStreamClick" @scroll="pgOnStreamScroll">
+                        <div v-for="(m, idx) in harness.messages" :key="'hsm-'+idx" class="pgm-row" :class="'pgm-row--' + m.role">
+                            <div class="pgm-avatar">{{ m.role === 'assistant' ? 'AI' : (m.role === 'tool' ? '⚙' : (m.role === 'system' ? 'SYS' : 'YOU')) }}</div>
+                            <div class="pgm-main">
+                                <div class="pgm-head">
+                                    <span class="pgm-role">{{ m.role }}</span>
+                                    <span v-if="m.role === 'tool'" class="pgm-badge">{{ m.name }}</span>
+                                    <span v-if="m.role === 'assistant' && m.latency" class="pgm-badge">{{ m.latency }} ms</span>
+                                    <span v-if="m.role === 'assistant' && m.usage" class="pgm-badge">
+                                        tokens {{ m.usage.prompt_tokens ?? '?' }} → {{ m.usage.completion_tokens ?? '?' }}
+                                    </span>
+                                    <span v-if="m.role === 'tool' && m.duration" class="pgm-badge">{{ m.duration }} ms</span>
+                                    <span v-if="m.role === 'tool' && m.error" class="pgm-badge pgm-badge--err">失败</span>
+                                </div>
+                                <details v-if="m.reasoning" class="pgm-reason">
+                                    <summary>思考过程 · {{ m.reasoning.length }} 字</summary>
+                                    <div class="pgm-reason-body">{{ m.reasoning }}</div>
+                                </details>
+                                <div v-if="m.role === 'tool'" class="pgm-tool-call">
+                                    <div class="pgm-tool-args">{{ m.name }}({{ m.arguments }})</div>
+                                    <pre class="pgm-tool-result">{{ m.result }}</pre>
+                                </div>
+                                <template v-else>
+                                    <div v-if="m.content" class="pgm-md" v-html="pgMarkdown(m.content)"></div>
+                                    <div v-else-if="m.role === 'assistant' && !m.live" class="pgm-md" style="color:var(--text-muted);">
+                                        （本步没有正文，只调用了工具）
+                                    </div>
+                                </template>
+                            </div>
+                        </div>
+
+                        <div v-if="harness.running" class="pgm-row pgm-row--assistant">
+                            <div class="pgm-avatar">AI</div>
+                            <div class="pgm-main">
+                                <div class="pgm-head">
+                                    <span class="pgm-role">assistant</span>
+                                    <span class="pgm-badge"><span class="pgm-dot"></span>运行中 · 第 {{ harness.step + 1 }} 步</span>
+                                </div>
+                                <div class="pgm-md" style="color:var(--text-muted);">正在调用模型…</div>
+                            </div>
+                        </div>
+
+                        <div v-if="harness.error" class="pgm-row pgm-row--assistant">
+                            <div class="pgm-avatar">!</div>
+                            <div class="pgm-main">
+                                <div class="pgm-head"><span class="pgm-role" style="color:#fda4af;">error</span></div>
+                                <div class="pgm-md" style="color:#fda4af;">{{ harness.error }}</div>
+                            </div>
+                        </div>
+
+                        <div v-if="!harness.messages.length && !harness.running" class="pgm-empty">
+                            <div class="pgm-empty-icon">🤖</div>
+                            <div>给模型一个任务，它会自己调用工具（列目录 / 读文件 / 写文件 / 运行命令）直到完成。</div>
+                            <div class="pgm-empty-hint">工具只能访问下方指定的工作区目录 · 运行命令需显式勾选</div>
+                        </div>
+                    </div>
+
+                    <div class="pg-composer-wrap">
+                        <!-- 目标选择：默认按当前选择展开到对应列，不必每次从平台重来；
+                             顶部搜索框可跨平台直选模型 / 接口。 -->
+                        <div v-if="playground.pickerOpen" class="pg-picker"
+                             :style="{ width: playground.targetKind === 'lapi' ? '340px' : '540px' }">
+                            <div class="pg-picker-head">
+                                <input class="pg-picker-search" v-model="playground.pickerQuery" spellcheck="false"
+                                       @keydown.esc.prevent="playground.pickerOpen = false"
+                                       :placeholder="playground.targetKind === 'rapi' ? '搜模型 / 平台，跨平台直选…' : '搜接口…'">
+                                <button type="button" class="pg-picker-x" title="关闭" @click="playground.pickerOpen = false">✕</button>
+                            </div>
+
+                            <!-- 搜索结果：扁平列表，点一下直接落地 -->
+                            <div v-if="playground.pickerQuery.trim()" class="pg-picker-flat">
+                                <div v-for="hit in pgPickerHits" :key="hit.key" class="pg-picker-item pg-picker-hit"
+                                     @click="pgPickHit(hit)">
+                                    <span class="pg-picker-hit-title">{{ hit.title }}</span>
+                                    <span class="pg-picker-hit-sub">{{ hit.sub }}</span>
+                                </div>
+                                <div v-if="!pgPickerHits.length" class="pg-picker-empty">没有匹配项</div>
+                            </div>
+
+                            <!-- 级联三列：接口模式与平台无关，直接给接口列 -->
+                            <div v-else class="pg-picker-cols">
+                                <template v-if="playground.targetKind === 'rapi'">
+                                    <div class="pg-picker-col">
+                                        <div class="pg-picker-title">① 平台</div>
+                                        <div class="pg-picker-list" ref="pgPlatformListEl">
+                                            <div v-for="p in platforms" :key="'pkp-'+p.id" class="pg-picker-item"
+                                                 :class="{ active: String(p.id) === String(playground.platformId) }"
+                                                 @click="pgPickPlatform(p)">{{ p.name }}</div>
+                                            <div v-if="!platforms.length" class="pg-picker-empty">暂无平台</div>
+                                        </div>
+                                    </div>
+                                    <div v-if="playground.pickStep >= 2" class="pg-picker-col">
+                                        <div class="pg-picker-title">② Key</div>
+                                        <div class="pg-picker-list">
+                                            <div class="pg-picker-item" :class="{ active: playground.keyId === 0 }" @click="pgPickKey(null)">平台 Token</div>
+                                            <div v-for="k in pgKeys" :key="'pkk-'+k.id" class="pg-picker-item"
+                                                 :class="{ active: k.id === playground.keyId }" @click="pgPickKey(k)">#{{ k.key_index }}<span v-if="k.label"> · {{ k.label }}</span></div>
+                                            <div v-if="!pgKeys.length" class="pg-picker-empty">该平台无 Key</div>
+                                        </div>
+                                    </div>
+                                </template>
+                                <div v-if="playground.pickStep >= 3" class="pg-picker-col">
+                                    <div class="pg-picker-title">{{ playground.targetKind === 'rapi' ? '③ 模型' : '接口' }}</div>
+                                    <div class="pg-picker-list">
+                                        <template v-if="playground.targetKind === 'rapi'">
+                                            <div v-for="rp in pgRapis" :key="'pkr-'+rp.id" class="pg-picker-item"
+                                                 :class="{ active: String(rp.id) === String(playground.rapiId) }"
+                                                 @click="pgPickRapi(rp)">{{ rapiDisplayName(rp) }}<span v-if="rp.model && rp.model !== rapiDisplayName(rp)"> · {{ rp.model }}</span></div>
+                                            <div v-if="!pgRapis.length" class="pg-picker-empty">该平台无模型</div>
+                                        </template>
+                                        <template v-else>
+                                            <div v-for="l in lapis" :key="'pkl-'+l.id" class="pg-picker-item"
+                                                 :class="{ active: l.alias === playground.lapiAlias }"
+                                                 @click="pgPickLapi(l)">{{ l.alias }}</div>
+                                            <div v-if="!lapis.length" class="pg-picker-empty">暂无接口</div>
+                                        </template>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="pg-composer">
+                            <div class="pg-composer-bar">
+                                <button class="pg-target-btn" @click="pgTogglePicker" title="按当前选择展开；也可直接搜索模型 / 接口">🎯 {{ pgTargetSummary }} ▾</button>
+                                <select class="form-control pg-fmt-select" v-model="playground.format" title="访问协议">
+                                    <option value="openai">OpenAI Chat</option>
+                                    <option value="openai_responses">OpenAI Responses</option>
+                                    <option value="anthropic">Anthropic</option>
+                                    <option value="gemini">Gemini</option>
+                                </select>
+                                <span class="toolbar__hint toolbar__end">{{ playground.targetKind === 'rapi' ? '直测上游' : '本地网关' }} · agent 循环</span>
+                            </div>
+                            <div class="pg-composer-bar">
+                                <input type="text" class="form-control" v-model="harness.workspace"
+                                       placeholder="工作区目录（留空=网关进程当前目录）" spellcheck="false"
+                                       style="flex:1;min-width:200px;font-family:var(--font-mono);font-size:0.8rem;">
+                                <label class="checkbox-container" style="margin:0;white-space:nowrap;">
+                                    <input type="checkbox" v-model="harness.allowCommand"><span>允许运行命令</span>
+                                </label>
+                                <span class="u-muted-sm">最多</span>
+                                <input type="number" min="1" max="30" class="form-control" v-model.number="harness.maxSteps"
+                                       style="width:64px;height:30px;padding:0 6px;">
+                                <span class="u-muted-sm">步</span>
+                            </div>
+                            <div class="pg-composer-main">
+                                <textarea ref="pgDraftEl" v-model="harness.task" rows="2"
+                                          placeholder="描述任务，例如：读一下 README.md，总结这个项目的构建命令"
+                                          @keydown.enter.exact.prevent="harnessRun"></textarea>
+                                <button v-if="!harness.running" class="btn btn-primary" :disabled="!harness.task.trim()" @click="harnessRun">运行</button>
+                                <button v-else class="btn btn-danger" @click="harnessStop">停止</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="toolbar toolbar--flush pg-chat-footer">
+                        <details class="pg-advanced">
+                            <summary>高级选项</summary>
+                            <div class="pg-advanced-body">
+                                <div class="form-group"><label>Temperature</label><input type="number" step="0.1" min="0" max="2" class="form-control" v-model="playground.params.temperature"></div>
+                                <div class="form-group"><label>Max Tokens</label><input type="number" step="1" min="1" class="form-control" v-model="playground.params.maxTokens" placeholder="留空=上游默认"></div>
+                                <div class="form-group" style="flex:1;min-width:260px;">
+                                    <label>System Prompt</label>
+                                    <textarea class="form-control" rows="2" v-model="harness.system" placeholder="可选：系统设定"></textarea>
+                                </div>
+                            </div>
+                        </details>
+                        <button class="btn btn-secondary btn-sm" @click="harnessClear">清空会话</button>
+                        <span v-if="harness.workspaceResolved" class="toolbar__hint">工作区：{{ harness.workspaceResolved }}</span>
+                    </div>
                 </div>
 
                 <!-- 对话标签：现代聊天窗口（支持 SSE 增量渲染） -->
@@ -3469,6 +3655,19 @@
                                            v-model="platformModal.form.login_account"
                                            maxlength="200" autocomplete="off" spellcheck="false">
                                 </div>
+                            </div>
+
+                            <!-- 多 Key 轮转指纹混淆 -->
+                            <div class="form-group" style="margin-top:14px;">
+                                <label class="checkbox-container" style="margin:0;">
+                                    <input type="checkbox" v-model="platformModal.obfuscate">
+                                    <span>多 Key 轮转时混淆指纹（每把 Key 使用不同的浏览器指纹头）</span>
+                                </label>
+                                <small style="color:var(--text-muted);font-size:0.77rem;margin-top:4px;display:block;">
+                                    开启后，同一平台下轮转的每把 Key 会按自身身份稳定派生一套浏览器特征头
+                                    （User-Agent / sec-ch-ua / Accept-Language 等）：同一把 Key 每次一致，不同 Key 互不相同。
+                                    只影响浏览器特征头，不触碰鉴权头；你显式配置的自定义头仍然优先。
+                                </small>
                             </div>
 
                             <!-- 平台操作：启用/禁用、重试、探测（仅编辑已有平台时显示，全部在弹窗内完成） -->
@@ -4680,6 +4879,7 @@
                     form: { name: '', base_url: '', notes: '', login_account: '' },
                     formats: [],      // selected access protocols (openai / anthropic / gemini / openai_responses)
                     headers: [],      // platform-level custom headers staging list
+                    obfuscate: false, // 多 Key 指纹混淆开关（按 base_url 存 settings）
                     // 协议探测结果：面板只展示探测通过、可供用户选择的协议范围。
                     probe: { loading: false, done: false, error: '', model: '', results: [], supported: [] },
                 });
@@ -5183,7 +5383,7 @@
                     keyId: 0,                       // 0 = 平台 Token
                     rapiId: '',
                     lapiAlias: '',
-                    mode: 'chat',                   // 'chat' 对话模式 | 'raw' 报文模式
+                    mode: 'harness',                // 'harness' agent 循环 | 'chat' 对话模式 | 'raw' 报文模式
                     format: 'openai',               // 访问协议：openai / openai_responses / anthropic / gemini
                     messages: [],
                     params: { temperature: '0.7', maxTokens: '' },
@@ -5217,6 +5417,21 @@
                         usage: null,
                     },
                 });
+
+                // HARNESS (训练场 agent 循环) — 服务端循环，面板通过 SSE 看每一步
+                const harness = reactive({
+                    task: '',
+                    system: '',
+                    workspace: '',
+                    workspaceResolved: '',
+                    maxSteps: 8,
+                    allowCommand: false,
+                    running: false,
+                    step: 0,
+                    messages: [],
+                    error: '',
+                });
+                let harnessAbort = null;
 
                 // TRAFFIC CHART instance
                 let trafficChart = null;
@@ -6514,6 +6729,7 @@
                             platformModal.headers = item.custom_headers && item.custom_headers !== ''
                                 ? JSON.parse(item.custom_headers) : [];
                         } catch (_) { platformModal.headers = []; }
+                        platformModal.obfuscate = !!item.obfuscate;
                         // Pre-check the protocols the platform currently declares;
                         // an undeclared platform defaults to OpenAI Chat so the
                         // form is never left with an empty (invalid) selection.
@@ -6526,6 +6742,7 @@
                         platformModal.form = { name: '', base_url: '', notes: '', login_account: '', enabled: true, available: true };
                         platformModal.formats = ['openai'];
                         platformModal.headers = [];
+                        platformModal.obfuscate = false;
                     }
                     platformModal.show = true;
                     // 已有平台：先探测上游真实支持的协议范围，再在结果里让用户选。
@@ -6671,6 +6888,18 @@
                             return;
                         }
                         const saved = await r.json().catch(() => ({}));
+                        // 多 Key 指纹混淆开关单独落 settings（按 base_url），
+                        // 不占 platform 列、不进 bundle 契约。
+                        try {
+                            await fetch('/api/platforms/obfuscate', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    base_url: form.base_url.trim(),
+                                    enabled: !!platformModal.obfuscate
+                                })
+                            });
+                        } catch (_) { /* 开关写入失败不阻断平台保存 */ }
                         showToast('成功', '平台配置已成功保存', 'success');
                         refreshAfterSave('platform');
                         closePlatformModal();
@@ -8268,6 +8497,143 @@
                     }
                 };
 
+                // ================= HARNESS（训练场 agent 循环）=================
+                const harnessClear = () => {
+                    harness.messages = [];
+                    harness.error = '';
+                    harness.step = 0;
+                    harness.workspaceResolved = '';
+                };
+                const harnessStop = () => {
+                    if (harnessAbort) { harnessAbort.abort(); harnessAbort = null; }
+                    harness.running = false;
+                };
+                // 解析 SSE 事件块（event: xxx / data: {...}）
+                const harnessHandleBlock = (block) => {
+                    let evt = 'message';
+                    const dataLines = [];
+                    for (const line of block.split('\n')) {
+                        if (line.startsWith('event:')) evt = line.slice(6).trim();
+                        else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+                    }
+                    const raw = dataLines.join('\n');
+                    if (!raw) return;
+                    const data = tryParseJSON(raw);
+                    if (!data || typeof data !== 'object') return;
+
+                    if (evt === 'start') {
+                        harness.workspaceResolved = data.workspace || '';
+                        return;
+                    }
+                    if (evt === 'step') {
+                        harness.step = (data.index || 0) + 1;
+                        if (data.error) {
+                            harness.error = data.error;
+                            return;
+                        }
+                        harness.messages.push({
+                            role: 'assistant',
+                            content: data.text || '',
+                            reasoning: data.reasoning || '',
+                            latency: data.latency_ms || 0,
+                            usage: data.usage || null,
+                            finish: data.finish || '',
+                        });
+                        return;
+                    }
+                    if (evt === 'tool') {
+                        harness.messages.push({
+                            role: 'tool',
+                            name: data.name || '',
+                            arguments: data.arguments || '',
+                            result: data.result || '',
+                            duration: data.duration_ms || 0,
+                            error: data.error || '',
+                        });
+                        return;
+                    }
+                    if (evt === 'error') {
+                        harness.error = data.error || '运行失败';
+                        return;
+                    }
+                    if (evt === 'done') {
+                        return;
+                    }
+                };
+                const harnessRun = async () => {
+                    const task = (harness.task || '').trim();
+                    if (!task || harness.running) return;
+                    if (playground.channel === 'upstream' && (!playground.platformId || !playground.rapiId)) {
+                        showToast('无法运行', '请先选择平台和模型', 'error');
+                        return;
+                    }
+                    if (playground.channel === 'gateway' && !playground.lapiAlias) {
+                        showToast('无法运行', '请先选择本地接口', 'error');
+                        return;
+                    }
+                    harness.messages = [];
+                    harness.error = '';
+                    harness.step = 0;
+                    harness.running = true;
+                    harnessAbort = new AbortController();
+
+                    const body = {
+                        target_kind: playground.targetKind === 'lapi' ? 'lapi' : 'rapi',
+                        rapi_id: Number(playground.rapiId) || 0,
+                        key_id: Number(playground.keyId) || 0,
+                        lapi_alias: playground.lapiAlias || '',
+                        format: playground.format || 'openai',
+                        system: harness.system || '',
+                        task,
+                        workspace: harness.workspace || '',
+                        max_steps: Number(harness.maxSteps) || 8,
+                        allow_command: !!harness.allowCommand,
+                    };
+                    if (playground.params.temperature !== '' && playground.params.temperature !== null) {
+                        body.temperature = Number(playground.params.temperature);
+                    }
+                    if (playground.params.maxTokens !== '' && playground.params.maxTokens !== null) {
+                        body.max_tokens = Number(playground.params.maxTokens);
+                    }
+
+                    try {
+                        const resp = await fetch('/api/harness/run', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(body),
+                            signal: harnessAbort.signal,
+                        });
+                        if (!resp.ok || !(resp.headers.get('content-type') || '').includes('text/event-stream')) {
+                            const errData = await resp.json().catch(() => ({}));
+                            harness.error = errData.error || ('请求失败: ' + resp.status);
+                            return;
+                        }
+                        const reader = resp.body.getReader();
+                        const decoder = new TextDecoder('utf-8');
+                        let buf = '';
+                        while (true) {
+                            const { value, done } = await reader.read();
+                            if (done) break;
+                            buf += decoder.decode(value, { stream: true });
+                            let idx;
+                            while ((idx = buf.indexOf('\n\n')) >= 0) {
+                                harnessHandleBlock(buf.slice(0, idx));
+                                buf = buf.slice(idx + 2);
+                            }
+                        }
+                        if (buf.trim()) harnessHandleBlock(buf);
+                    } catch (e) {
+                        if (e && e.name === 'AbortError') {
+                            harness.error = '已停止';
+                        } else {
+                            harness.error = '连接失败: ' + (e && e.message ? e.message : e);
+                        }
+                    } finally {
+                        harness.running = false;
+                        harnessAbort = null;
+                    }
+                };
+
                 // SYSTEM TOAST HELPER
                 // Only errors and warnings surface in the toast box; normal info is logged only.
                 const showToast = (title, message, type = 'primary') => {
@@ -8631,6 +8997,8 @@
                     pgPickerHits, pgPickHit, pgPlatformListEl,
                     pgStreamEl, pgHasReply, pgReplyHtml, pgEmptyReplyNote,
                     pgRoleGlyph, pgAutoGrow, pgCopyReply, pgOnStreamClick, pgOnStreamScroll,
+                    // Harness（训练场 agent 循环）
+                    harness, harnessRun, harnessStop, harnessClear, pgMarkdown,
                     removeToast
                 };
             }
