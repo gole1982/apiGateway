@@ -29,6 +29,10 @@ type restRouter struct {
 	deleted map[string]string           // 表 → DELETE 的 query
 	gets    []string                    // GET 过的表（按序，可重复）
 	seq     map[string]int64            // 表 → 自增 id 分配游标
+	hits    int                         // 收到过的 HTTP 请求总数（= 往返数）
+	// rejectColumn 模拟旧中心缺列：写请求体里带了这个列就返回 400（PostgREST
+	// 报 unknown column），用来测"中心未升级时整批去列重试"的兼容分支。
+	rejectColumn string
 }
 
 type recordedWrite struct {
@@ -52,10 +56,53 @@ func (rt *restRouter) serve(t *testing.T) *httptest.Server {
 		// /rest/v1/<table>
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		table := parts[len(parts)-1]
+		rt.mu.Lock()
+		rt.hits++
+		rt.mu.Unlock()
 
 		var body map[string]any
+		// PostgREST 的批量插入用数组体（[{...},{...}]）。旧 mock 只解成
+		// map[string]any，数组体会解析失败成 nil，导致"批插"在单测里看起来
+		// 什么都没写——那是 mock 的盲区，不是真实行为。
+		var bodyArr []map[string]any
 		if raw, _ := io.ReadAll(r.Body); len(raw) > 0 {
-			_ = json.Unmarshal(raw, &body)
+			if err := json.Unmarshal(raw, &body); err != nil {
+				_ = json.Unmarshal(raw, &bodyArr)
+			}
+		}
+		// 模拟旧中心缺列：请求体带了这个列就 400。
+		if rt.rejectColumn != "" {
+			has := body != nil && body[rt.rejectColumn] != nil
+			for _, b := range bodyArr {
+				if b[rt.rejectColumn] != nil {
+					has = true
+				}
+			}
+			if has {
+				http.Error(w, `{"message":"column `+rt.rejectColumn+` does not exist"}`, http.StatusBadRequest)
+				return
+			}
+		}
+		if len(bodyArr) > 0 {
+			rt.mu.Lock()
+			for _, b := range bodyArr {
+				rt.writes = append(rt.writes, recordedWrite{
+					Method: r.Method, Table: table, Query: r.URL.RawQuery, Body: b,
+				})
+			}
+			outRows := make([]map[string]any, 0, len(bodyArr))
+			for _, b := range bodyArr {
+				out := map[string]any{}
+				for k, v := range b {
+					out[k] = v
+				}
+				out["id"] = rt.nextID(table)
+				outRows = append(outRows, out)
+			}
+			rt.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(outRows)
+			return
 		}
 
 		rt.mu.Lock()

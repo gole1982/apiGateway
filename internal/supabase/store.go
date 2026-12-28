@@ -520,9 +520,29 @@ type credSnapshot struct {
 func (s *Store) snapshotCredentials(platformID int64) (*credSnapshot, error) {
 	pid := strconv.FormatInt(platformID, 10)
 
-	credRows, err := s.callList(tblCred, "select=id,token_hash&platform_id=eq."+pid)
-	if err != nil {
-		return nil, err
+	// 三次读互不依赖，并行发（旧实现串行等三次 HTTPS 往返）。
+	var (
+		credRows []map[string]any
+		rapiRows []map[string]any
+		credErr  error
+		rapiErr  error
+		wg       sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		credRows, credErr = s.callList(tblCred, "select=id,token_hash&platform_id=eq."+pid)
+	}()
+	go func() {
+		defer wg.Done()
+		rapiRows, rapiErr = s.callList(tblRAPI, "select=id&platform_id=eq."+pid)
+	}()
+	wg.Wait()
+	if credErr != nil {
+		return nil, credErr
+	}
+	if rapiErr != nil {
+		return nil, rapiErr
 	}
 	snap := &credSnapshot{
 		hashByID: make(map[int64]string, len(credRows)),
@@ -541,20 +561,20 @@ func (s *Store) snapshotCredentials(platformID int64) (*credSnapshot, error) {
 	}
 
 	// 只关心本平台端点：别的端点的绑定不该被这次替换影响。
-	rapiRows, err := s.callList(tblRAPI, "select=id&platform_id=eq."+pid)
-	if err != nil {
-		return nil, err
-	}
 	own := make(map[int64]bool, len(rapiRows))
+	var ownIDs []string
 	for _, r := range rapiRows {
 		if id, ok := anyID(r["id"]); ok {
 			own[id] = true
+			ownIDs = append(ownIDs, strconv.FormatInt(id, 10))
 		}
 	}
 	if len(own) == 0 {
 		return snap, nil
 	}
-	bindRows, err := s.callList(tblBind, "select=rapi_id,credential_id")
+	// 一次 in.(...) 只取本平台端点的绑定（旧实现读全表绑定表）。
+	bindRows, err := s.callList(tblBind,
+		"select=rapi_id,credential_id&rapi_id=in.("+strings.Join(ownIDs, ",")+")")
 	if err != nil {
 		return nil, err
 	}
@@ -581,6 +601,8 @@ func (s *Store) snapshotCredentials(platformID int64) (*credSnapshot, error) {
 // 映射双路：先按旧 id（同一中心内精确，token 被改写也不丢），再按
 // token_hash（跨库一致的自然键，id 缺失时的兜底）。
 func (s *Store) restoreBindings(snap *credSnapshot, newIDByOld map[int64]int64, newIDByHash map[string]int64) error {
+	// 整批绑定一次数组体 POST：旧实现每条绑定一个 HTTPS 往返。
+	var rows []map[string]any
 	for rapiID, oldIDs := range snap.binds {
 		if len(oldIDs) == 0 {
 			continue
@@ -614,13 +636,13 @@ func (s *Store) restoreBindings(snap *credSnapshot, newIDByOld map[int64]int64, 
 		}
 
 		for _, cid := range want {
-			row := map[string]any{"rapi_id": rapiID, "credential_id": cid}
-			if err := s.call(http.MethodPost, tblBind, "", row, nil); err != nil {
-				return err
-			}
+			rows = append(rows, map[string]any{"rapi_id": rapiID, "credential_id": cid})
 		}
 	}
-	return nil
+	if len(rows) == 0 {
+		return nil
+	}
+	return s.call(http.MethodPost, tblBind, "", rows, nil)
 }
 
 // SetPlatformKeys：整平台密钥列表替换。PostgREST 无跨表事务 → 先快照、
@@ -637,30 +659,42 @@ func (s *Store) SetPlatformKeys(platformID int64, keys []models.PlatformKey) err
 		return err
 	}
 
+	// 一次数组体 POST 批量插入全部凭据（PostgREST 支持），而不是逐条一个请求：
+	// 旧实现是「每条凭据一个 HTTPS 往返」+「每条绑定一个往返」，一把存 8 把 Key
+	// 就是 8 个 POST 凭据 + 若干 POST 绑定，加上快照 3 次读 = 十几次串行往返。
 	newIDByOld := make(map[int64]int64, len(keys))
 	newIDByHash := make(map[string]int64, len(keys))
-	for i := range keys {
-		k := &keys[i]
-		oldID := k.ID // 调用方带的是旧中心 id（handler 从 GetPlatformKeys 取的）
-		row := keyRow(k)
-		row["platform_id"] = platformID
-		row["token"] = s.enc(k.Token)
+	if len(keys) > 0 {
+		rows := make([]map[string]any, 0, len(keys))
+		for i := range keys {
+			row := keyRow(&keys[i])
+			row["platform_id"] = platformID
+			row["token"] = s.enc(keys[i].Token)
+			rows = append(rows, row)
+		}
 		var out []map[string]any
-		if err := s.call(http.MethodPost, tblCred, "", row, &out); err != nil {
+		if err := s.call(http.MethodPost, tblCred, "", rows, &out); err != nil {
 			return err
 		}
-		nid := f64ToID(out)
-		if nid == 0 {
-			// 没有回读 id 就无法重建绑定（也无法回填给调用方）。
-			return fmt.Errorf("supabase: credential insert for platform %d returned no id", platformID)
+		// PostgREST 批量插入按请求顺序回读每一行（均带 id），与提交顺序一一对应。
+		for i := range keys {
+			var nid int64
+			if i < len(out) {
+				nid = f64ToID(out[i : i+1])
+			}
+			if nid == 0 {
+				// 没有回读 id 就无法重建绑定（也无法回填给调用方）。
+				return fmt.Errorf("supabase: credential insert for platform %d returned no id", platformID)
+			}
+			k := &keys[i]
+			if k.ID > 0 {
+				newIDByOld[k.ID] = nid
+			}
+			if h := models.TokenHash(k.Token); h != "" {
+				newIDByHash[h] = nid
+			}
+			k.ID = nid // 回填新 id，调用方不必再查一次
 		}
-		if oldID > 0 {
-			newIDByOld[oldID] = nid
-		}
-		if h := models.TokenHash(k.Token); h != "" {
-			newIDByHash[h] = nid
-		}
-		k.ID = nid // 回填新 id，调用方不必再查一次
 	}
 
 	if err := s.restoreBindings(snap, newIDByOld, newIDByHash); err != nil {
@@ -780,6 +814,8 @@ func (s *Store) replaceBindings(rapiID int64, keyIDs string) error {
 		"rapi_id=eq."+strconv.FormatInt(rapiID, 10), nil, nil); err != nil {
 		return err
 	}
+	// 一次数组体 POST 批量插入（旧实现每条绑定一个 HTTPS 往返）。
+	var rows []map[string]any
 	for _, p := range strings.Split(keyIDs, ",") {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -789,12 +825,12 @@ func (s *Store) replaceBindings(rapiID int64, keyIDs string) error {
 		if err != nil {
 			continue // 与 v1 mapCSV 同策略：跳过无法解析的项，不整批失败
 		}
-		row := map[string]any{"rapi_id": rapiID, "credential_id": cid}
-		if err := s.call(http.MethodPost, tblBind, "", row, nil); err != nil {
-			return err
-		}
+		rows = append(rows, map[string]any{"rapi_id": rapiID, "credential_id": cid})
 	}
-	return nil
+	if len(rows) == 0 {
+		return nil
+	}
+	return s.call(http.MethodPost, tblBind, "", rows, nil)
 }
 
 func (s *Store) GetRAPIs() ([]models.RAPIWithPlatform, error) {
@@ -1316,31 +1352,78 @@ func (s *Store) SetLAPIRAPIOrder(lapiID int64, rapiIDs []int64) error {
 		return err
 	}
 	// MUID 解析：中心 rapi 有 muid 列时一并写入；查不到（旧中心）就留空。
-	muids := make([]string, len(rapiIDs))
-	for i, rid := range rapiIDs {
-		if wp, err := s.getRAPIByIDNoBindings(rid); err == nil && wp != nil {
-			muids[i] = wp.MUID
+	//
+	// 一次 in.(...) 读回整条链的 muid，而不是逐个模型 getRAPIByIDNoBindings。
+	// 旧实现是每模型 3 个串行 HTTPS 往返（rapi + platform + keys），链上 N 个
+	// 模型就是 3N 次读 + N 次写；中心模式下一次保存能到几十次往返（实测链长 5
+	// = 20 次往返）。链越长、保存越慢。这里压成固定 3 次：1 读 + 1 删 + 1 批插。
+	muids := s.rapiMUIDsForOrder(rapiIDs)
+
+	// PostgREST 批量插入要求数组里每个对象的键完全一致（否则报 "All object keys
+	// must match"），所以 rapi_muid 要么整批都带、要么整批都不带 —— 只有链上每个
+	// 模型都解析到 muid 时才带。旧中心（无此列）本来也走不到这里。
+	allMUID := len(rapiIDs) > 0
+	for _, rid := range rapiIDs {
+		if muids[rid] == "" {
+			allMUID = false
+			break
 		}
 	}
+	rows := make([]map[string]any, len(rapiIDs))
 	for i, rid := range rapiIDs {
 		row := map[string]any{"lapi_id": lapiID, "rapi_id": rid, "order_index": i}
-		if muids[i] != "" {
-			row["rapi_muid"] = muids[i]
+		if allMUID {
+			row["rapi_muid"] = muids[rid]
 		}
-		if err := s.call(http.MethodPost, tblOrder, "", row, nil); err != nil {
-			if muids[i] != "" && strings.Contains(err.Error(), "rapi_muid") {
-				// 旧中心无此列：去掉再试一次
+		rows[i] = row
+	}
+
+	// 一条 POST 带数组体批量插入（PostgREST 支持），不是每行一个请求。
+	if err := s.call(http.MethodPost, tblOrder, "", rows, nil); err != nil {
+		if strings.Contains(err.Error(), "rapi_muid") {
+			// 旧中心无此列：整批去掉 rapi_muid 再试一次。
+			for _, row := range rows {
 				delete(row, "rapi_muid")
-				if err2 := s.call(http.MethodPost, tblOrder, "", row, nil); err2 != nil {
-					return err2
-				}
-				continue
 			}
-			return err
+			if err2 := s.call(http.MethodPost, tblOrder, "", rows, nil); err2 != nil {
+				return err2
+			}
+			s.changed()
+			return nil
 		}
+		return err
 	}
 	s.changed()
 	return nil
+}
+
+// rapiMUIDsForOrder 一次读回传这组模型 id 的 muid（id → muid）。读不到返回空
+// map：调用方按"没有 muid"处理，不因读失败挡住保存。
+func (s *Store) rapiMUIDsForOrder(rapiIDs []int64) map[int64]string {
+	out := make(map[int64]string, len(rapiIDs))
+	if len(rapiIDs) == 0 {
+		return out
+	}
+	ids := make([]string, len(rapiIDs))
+	for i, id := range rapiIDs {
+		ids[i] = strconv.FormatInt(id, 10)
+	}
+	q := "select=id,muid&id=in.(" + strings.Join(ids, ",") + ")"
+	rows, err := s.callList(tblRAPI, q)
+	if err != nil {
+		// 旧中心无 muid 列：退回只查 id 也是白查，直接按"无 muid"处理。
+		return out
+	}
+	for _, r := range rows {
+		id, ok := r["id"].(float64)
+		if !ok {
+			continue
+		}
+		if m, ok := r["muid"].(string); ok && strings.TrimSpace(m) != "" {
+			out[int64(id)] = m
+		}
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -1598,8 +1681,27 @@ func (s *Store) deleteByID(table string, id int64) error {
 }
 
 func (s *Store) setSortOrder(table string, ids []int64) error {
+	// 并行 PATCH 取代逐行串行 PATCH：旧实现每次排序要发 N 个串行 HTTPS 往返
+	// （20 个平台排一次序 = 20 个往返）。sort_order 是绝对值，各行列间无先后
+	// 依赖，并行发一轮即可，语义与逐行 PATCH 完全一致（不存在的 id 仍是无操作）。
+	// 不用 upsert：数组体 upsert 遇到不存在的 id 会插入一行几乎空白的记录，
+	// 与旧语义不符。
+	if len(ids) == 0 {
+		return nil
+	}
+	errs := make([]error, len(ids))
+	var wg sync.WaitGroup
+	wg.Add(len(ids))
 	for i, id := range ids {
-		if err := s.patchOne(table, id, map[string]any{"sort_order": i, "updated_at": nowPtr()}); err != nil {
+		go func(i int, id int64) {
+			defer wg.Done()
+			errs[i] = s.patchOne(table, id,
+				map[string]any{"sort_order": i, "updated_at": nowPtr()})
+		}(i, id)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			return err
 		}
 	}

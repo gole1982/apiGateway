@@ -1072,17 +1072,8 @@ func createWebHandler() http.Handler {
 			endScope()
 			if wasUnavailable {
 				// 重探测放后台：上游探测（多格式 × 多候选 URL，超时可达数十秒）
-				// 不能挡住保存响应，否则纯改名也要等很久。用独立 context，
-				// handler 返回后 r.Context() 会取消，不能直接传下去。
-				go func(rapiID int64, alias string) {
-					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-					defer cancel()
-					rep := proxyGateway.RecoverRAPIs(ctx, []int64{rapiID}, 1, 8)
-					if len(rep.Recovered) > 0 {
-						logger.DefaultConsole().Info("service", "[API] auto-recovered model after whitelist edit",
-							"rapi_id", rapiID, "alias", alias)
-					}
-				}(rapi.ID, rapi.Alias)
+				// 不能挡住保存响应，否则纯改名也要等很久。
+				go recoverRAPIsAsyncDetail([]int64{rapi.ID}, "whitelist edit", rapi.Alias)
 			}
 			w.Write([]byte(`{"success":true}`))
 
@@ -1148,16 +1139,19 @@ func createWebHandler() http.Handler {
 		}
 		var req struct {
 			RAPIID         int64  `json:"rapi_id"`
+			PlatformID     int64  `json:"platform_id"`
+			Model          string `json:"model"`
 			KeyID          int64  `json:"key_id"`
 			Body           string `json:"body"`
 			Format         string `json:"format"`
+			CustomHeaders  string `json:"custom_headers"`
 			ClearOnSuccess bool   `json:"clear_on_success"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, `{"error":"invalid json"}`, 400)
 			return
 		}
-		target, status, err := resolveRAPITestTarget(req.RAPIID, req.KeyID, req.Format)
+		target, status, err := resolveRAPITestTarget(req.RAPIID, req.PlatformID, req.KeyID, req.Model, req.Format, req.CustomHeaders)
 		if err != nil {
 			writeJSONError(w, status, err)
 			return
@@ -1239,16 +1233,19 @@ func createWebHandler() http.Handler {
 		}
 		var req struct {
 			RAPIID         int64  `json:"rapi_id"`
+			PlatformID     int64  `json:"platform_id"`
+			Model          string `json:"model"`
 			KeyID          int64  `json:"key_id"`
 			Body           string `json:"body"`
 			Format         string `json:"format"`
+			CustomHeaders  string `json:"custom_headers"`
 			ClearOnSuccess bool   `json:"clear_on_success"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSONError(w, 400, fmt.Errorf("invalid json"))
 			return
 		}
-		target, status, err := resolveRAPITestTarget(req.RAPIID, req.KeyID, req.Format)
+		target, status, err := resolveRAPITestTarget(req.RAPIID, req.PlatformID, req.KeyID, req.Model, req.Format, req.CustomHeaders)
 		if err != nil {
 			writeJSONError(w, status, err)
 			return
@@ -1583,12 +1580,9 @@ func createWebHandler() http.Handler {
 			}
 			proxyGateway.UnblockKeyForModel(keyID, rapiID)
 			// If the model was persisted unavailable because its pool was all
-			// blocked, re-probe it now that a key is unblocked.
-			rep := proxyGateway.RecoverRAPIs(r.Context(), []int64{rapiID}, 1, 8)
-			if len(rep.Recovered) > 0 {
-				logger.DefaultConsole().Info("service", "[BLOCK] model auto-restored after unblock",
-					"rapi_id", rapiID)
-			}
+			// blocked, re-probe it now that a key is unblocked. 探测放后台：
+			// 同步探测会让"解除限制"按钮等上游最多 8 秒。
+			go recoverRAPIsAsync([]int64{rapiID}, "block resolved")
 			w.Write([]byte(`{"success":true}`))
 		default:
 			http.Error(w, `{"error":"method not allowed"}`, 405)
@@ -2608,11 +2602,9 @@ func createWebHandler() http.Handler {
 			// dead, and restore the ones that actually respond with the new key.
 			// Models whose pool is still dead stay marked unavailable.
 			if strings.TrimSpace(k.Token) != "" {
-				rep := proxyGateway.RecoverPlatformRAPIs(r.Context(), platformID, 4, 8)
-				if len(rep.Recovered) > 0 {
-					logger.DefaultConsole().Info("service", "[KEY] auto-recovered models after key add",
-						"platform_id", platformID, "recovered", len(rep.Recovered))
-				}
+				// 探测放后台：上游探测（多格式 × 多候选 URL）每个模型最多等 8 秒，
+				// 放在这里会让"添加密钥"响应被上游的慢响应拖住。
+				go recoverPlatformRAPIsAsync(platformID, "key add")
 			}
 			k.Token = redactToken(k.Token)
 			data, _ := json.Marshal(k)
@@ -2726,11 +2718,9 @@ func createWebHandler() http.Handler {
 				}
 			}
 			if hasNonEmpty {
-				rep := proxyGateway.RecoverPlatformRAPIs(r.Context(), platformID, 4, 8)
-				if len(rep.Recovered) > 0 {
-					logger.DefaultConsole().Info("service", "[KEY] auto-recovered models after key list replace",
-						"platform_id", platformID, "recovered", len(rep.Recovered))
-				}
+				// 探测放后台：整平台所有失活模型一起探，同步做会让"保存密钥列表"
+				// 的响应被上游慢响应整段拖住。
+				go recoverPlatformRAPIsAsync(platformID, "key list replace")
 			}
 			w.Write([]byte(`{"success":true}`))
 
@@ -3639,6 +3629,42 @@ func isDerivedRAPIAlias(prev *models.RAPI, alias string) bool {
 //   - 模型新增（单条 POST 与批量导入）后
 //   - 模型属性编辑（PUT）后 —— 身份变了就要换接口，旧接口该摘的摘、
 //     该删的删，否则同一个模型会同时挂在两个接口上，路由链互相污染。
+//
+// recoverRAPIsAsyncDetail / recoverRAPIsAsync / recoverPlatformRAPIsAsync 是
+// 保存类 handler 的"写成功后自动重探测"后台入口。上游探测（多格式 × 多候选
+// URL）每个模型最多等 perProbeTimeout 秒，放在写请求里会按探测耗时把保存响应
+// 一起拖住——纯改个模型名也可能等十几秒。用独立 context：handler 返回后
+// r.Context() 会取消，不能直接传下去。
+func recoverRAPIsAsyncDetail(rapiIDs []int64, reason, alias string) {
+	if proxyGateway == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rep := proxyGateway.RecoverRAPIs(ctx, rapiIDs, 1, 8)
+	if len(rep.Recovered) > 0 {
+		logger.DefaultConsole().Info("service", "[RECOVER] model auto-recovered after "+reason,
+			"rapi_ids", rapiIDs, "alias", alias)
+	}
+}
+
+func recoverRAPIsAsync(rapiIDs []int64, reason string) {
+	recoverRAPIsAsyncDetail(rapiIDs, reason, "")
+}
+
+func recoverPlatformRAPIsAsync(platformID int64, reason string) {
+	if proxyGateway == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rep := proxyGateway.RecoverPlatformRAPIs(ctx, platformID, 4, 8)
+	if len(rep.Recovered) > 0 {
+		logger.DefaultConsole().Info("service", "[RECOVER] models auto-recovered after "+reason,
+			"platform_id", platformID, "recovered", len(rep.Recovered))
+	}
+}
+
 func syncRAPILAPIMapping(rapi *models.RAPI) {
 	if rapi == nil || rapi.ID == 0 {
 		return
@@ -4090,14 +4116,60 @@ type rapiTestTarget struct {
 // concrete upstream target. The returned status is the HTTP status to report
 // when err != nil (0 on success). keyID=0 falls back to the platform-level token.
 // format="" keeps the legacy behaviour: openai, or gemini for Google-native.
-func resolveRAPITestTarget(rapiID, keyID int64, format string) (*rapiTestTarget, int, error) {
-	rapi, err := store.A().GetRAPIByID(rapiID)
-	if err != nil || rapi == nil {
-		return nil, 404, fmt.Errorf("模型不存在")
-	}
-	platform, err := store.A().GetPlatformByID(rapi.PlatformID)
-	if err != nil || platform == nil {
-		return nil, 404, fmt.Errorf("平台不存在")
+//
+// An unsaved model can be tested before its RAPI row exists: pass platformID
+// plus the upstream model name (rapiID=0). That is how the panel verifies a
+// model name straight from the edit modal — a model that is not configured yet
+// cannot be probed by id, and saving it first to find out it is wrong is the
+// round trip this avoids. customHeaders mirrors the modal's header editor so
+// the probe dials the same way a saved RAPI would.
+func resolveRAPITestTarget(rapiID, platformID, keyID int64, modelName, format, customHeaders string) (*rapiTestTarget, int, error) {
+	var (
+		rapi     *models.RAPIWithPlatform
+		platform *models.Platform
+		err      error
+	)
+	if rapiID > 0 {
+		rapi, err = store.A().GetRAPIByID(rapiID)
+		if err != nil || rapi == nil {
+			return nil, 404, fmt.Errorf("模型不存在")
+		}
+		platform, err = store.A().GetPlatformByID(rapi.PlatformID)
+		if err != nil || platform == nil {
+			return nil, 404, fmt.Errorf("平台不存在")
+		}
+		// The panel sends the modal's current form values: editing a saved model
+		// and pressing 测试 must probe what is in the form, not what was saved
+		// last time. Empty means "not provided" (harness and other callers), so
+		// the stored row is used as-is.
+		if m := strings.TrimSpace(modelName); m != "" {
+			rapi.Model = m
+		}
+		if strings.TrimSpace(customHeaders) != "" {
+			rapi.CustomHeaders = customHeaders
+		}
+	} else {
+		modelName = strings.TrimSpace(modelName)
+		if platformID <= 0 || modelName == "" {
+			return nil, 400, fmt.Errorf("请选择平台并填写上游模型名")
+		}
+		platform, err = store.A().GetPlatformByID(platformID)
+		if err != nil || platform == nil {
+			return nil, 404, fmt.Errorf("平台不存在")
+		}
+		// Synthetic RAPI for the unsaved model: only the fields the probe needs.
+		rapi = &models.RAPIWithPlatform{
+			Model:                    modelName,
+			Alias:                    strings.ToLower(modelName),
+			PlatformID:               platform.ID,
+			PlatformName:             platform.Name,
+			BaseURL:                  platform.BaseURL,
+			PlatformSupportedFormats: platform.SupportedFormats,
+			PlatformFormatEndpoints:  platform.FormatEndpoints,
+			CustomHeaders:            customHeaders,
+			Enabled:                  true,
+			Available:                true,
+		}
 	}
 	var token string
 	if keyID > 0 {

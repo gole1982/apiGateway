@@ -2463,7 +2463,7 @@
                                 <div v-for="r in rapis.filter(r => r.platform_id === platformDetail.id)" :key="'dr-'+r.id"
                                      style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.84rem;padding:5px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.05);"
                                      @click="openDetail('rapi', r.id)">
-                                    <span style="font-family:var(--font-mono);font-weight:600;color:var(--color-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ rapiDisplayName(r) }}</span>
+                                    <span style="font-family:var(--font-mono);font-weight:600;color:var(--color-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ rapiAttrOrNotes(r) }}</span>
                                     <span v-if="!r.available" style="font-size:0.7rem;color:var(--color-danger);font-weight:600;">失效</span>
                                     <span v-else-if="!r.enabled" class="u-muted-xs">禁用</span>
                                     <span class="u-flex1"></span>
@@ -2669,8 +2669,7 @@
                                  style="display:flex;align-items:center;gap:10px;cursor:pointer;font-size:0.84rem;padding:6px 10px;border-radius:6px;border:1px solid rgba(255,255,255,0.05);"
                                  @click="openDetail('rapi', r.id)">
                                 <span style="font-family:var(--font-mono);color:var(--text-muted);">{{ idx + 1 }}.</span>
-                                <span class="platform-type type-static">{{ getPlatformName(r.platform_id) }}</span>
-                                <span style="font-family:var(--font-mono);font-weight:600;color:var(--color-primary);">{{ rapiDisplayName(r) }}</span>
+                                <span style="font-family:var(--font-mono);font-weight:600;color:var(--color-primary);">{{ lapiModelLabel(lapiDetail, r) }}</span>
                                 <span v-if="r.enabled && r.available" style="font-size:0.7rem;color:var(--color-success);">有效</span>
                                 <span v-else style="font-size:0.7rem;color:var(--color-danger);">失效</span>
                                 <span class="u-flex1"></span>
@@ -2746,8 +2745,7 @@
                                         <div style="display:flex;align-items:center;gap:6px;padding:3px 8px;border-radius:5px;background:rgba(16,185,129,0.05);border:1px solid rgba(16,185,129,0.15);cursor:pointer;"
                                              @click="openDetail('rapi', lapi._rapis.find(r => r.enabled && r.available).id)" title="查看模型详情">
                                             <svg style="width:10px;height:10px;flex-shrink:0;color:var(--color-success);" viewBox="0 0 24 24" fill="currentColor"><polygon points="5,3 19,12 5,21"/></svg>
-                                            <span style="font-family:var(--font-mono);font-size:0.8rem;font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-primary);">{{ rapiDisplayName(lapi._rapis.find(r => r.enabled && r.available)) }}</span>
-                                            <span style="font-size:0.68rem;color:var(--color-primary);background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.15);border-radius:3px;padding:0 5px;font-family:var(--font-mono);flex-shrink:0;max-width:90px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ getPlatformName(lapi._rapis.find(r => r.enabled && r.available).platform_id) }}</span>
+                                            <span style="font-family:var(--font-mono);font-size:0.8rem;font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-primary);" :title="rapiDisplayName(lapi._rapis.find(r => r.enabled && r.available))">{{ lapiModelLabel(lapi, lapi._rapis.find(r => r.enabled && r.available)) }}</span>
                                         </div>
                                     </template>
                                     <div v-else-if="lapi._rapis && lapi._rapis.length > 0" style="font-size:0.8rem;color:var(--color-danger);">
@@ -2763,7 +2761,7 @@
                                              style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:1px 0;line-height:1.7;">
                                             <span style="font-family:var(--font-mono);font-size:0.74rem;font-weight:600;white-space:nowrap;cursor:pointer;"
                                                   :style="{ color: r.enabled && r.available ? 'var(--text-primary)' : 'var(--color-danger)' }"
-                                                  @click="openDetail('rapi', r.id)">{{ rapiDisplayName(r) }}</span>
+                                                  @click="openDetail('rapi', r.id)">{{ lapiModelLabel(lapi, r) }}</span>
                                             <span v-for="k in chainIssues(r)" :key="k.id" :style="keyBadgeStyleFor(k, r)" :title="keyBadgeTitleFor(k, r)"
                                                   class="u-pointer" @click="openDetail('key', k.id)">
                                                 <template v-if="keyModelBlock(k, r)">🔒 {{ keyShortLabel(k) }}</template>
@@ -3878,20 +3876,24 @@
                             </div>
                         </div>
 
-                        <!-- 模型操作：启用/禁用、重试、测试（仅编辑已有模型时显示，全部在弹窗内完成） -->
-                        <div v-if="rapiModal.item" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:16px;padding-top:16px;border-top:1px dashed rgba(255,255,255,0.1);">
+                        <!-- 模型操作：启用/禁用、重试、测试（全部在弹窗内完成）。
+                             测试对未保存的模型同样可用：按当前表单的平台 + 模型名直测上游，
+                             不必先保存再发现模型名写错。 -->
+                        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:16px;padding-top:16px;border-top:1px dashed rgba(255,255,255,0.1);">
                             <span style="font-weight:600;font-size:0.86rem;">模型操作</span>
-                            <button type="button" class="plat-toggle" :class="rapiModal.item.enabled ? 'on' : 'off'"
+                            <button v-if="rapiModal.item" type="button" class="plat-toggle" :class="rapiModal.item.enabled ? 'on' : 'off'"
                                     @click="toggleRapi(rapiModal.item)" title="启用/禁用该模型">
                                 <span class="plat-toggle-dot"></span>{{ rapiModal.item.enabled ? '生效' : '禁用' }}
                             </button>
-                            <button v-if="rapiModal.item.enabled && !rapiModal.item.available" type="button"
+                            <button v-if="rapiModal.item && rapiModal.item.enabled && !rapiModal.item.available" type="button"
                                     class="btn btn-sm ov-btn-danger" @click="restoreRapi(rapiModal.item)" title="重试连接，成功则恢复生效">重试</button>
-                            <button type="button" class="btn btn-secondary btn-sm" :disabled="rapiModal.item._testing"
-                                    @click="testRapiInPage(rapiModal.item)" title="直测该模型（/api/rapis/test），不跳转页面">
-                                {{ rapiModal.item._testing ? '测试中…' : '测试' }}
+                            <button type="button" class="btn btn-secondary btn-sm"
+                                    :disabled="rapiModal.testing || !canTestRapiModal"
+                                    :title="rapiModal.testing ? '测试中…' : (canTestRapiModal ? '直测该模型（/api/rapis/test），不跳转页面' : '请先选择平台并填写上游模型名')"
+                                    @click="testRapiInPage(rapiModal.item)">
+                                {{ rapiModal.testing ? '测试中…' : '测试' }}
                             </button>
-                            <span v-if="rapiModal.item.enabled && !rapiModal.item.available && rapiModal.item.unavailable_reason"
+                            <span v-if="rapiModal.item && rapiModal.item.enabled && !rapiModal.item.available && rapiModal.item.unavailable_reason"
                                   style="font-size:0.76rem;color:var(--color-danger);">{{ rapiModal.item.unavailable_reason }}</span>
                         </div>
                     </div>
@@ -4091,8 +4093,9 @@
                                 <div class="chain-node-info">
                                     <div class="chain-index">{{ idx + 1 }}</div>
                                     <div class="chain-node-text">
-                                        <span class="chain-node-name">{{ rapiDisplayName(item) }}</span>
-                                        <span class="chain-node-platform">{{ getPlatformName(item.platform_id) }}</span>
+                                        <!-- 模型名已含平台名（自动接口=平台名；自定义接口=平台名 · 属性/备注），
+                                             不再单独渲染平台徽标，免得同一行出现两次平台。 -->
+                                        <span class="chain-node-name" :title="`${item.model || item.alias}`">{{ lapiModelLabel(lapiRoutesModal.lapi, item) }}</span>
                                     </div>
                                 </div>
                                 <div class="chain-node-actions">
@@ -4118,8 +4121,10 @@
                                     :class="{ 'rapi-quick-btn-match': r._score > 0 }"
                                     :title="`${r.model}`">
                                     <span style="display:flex;flex-direction:column;align-items:flex-start;gap:1px;">
-                                        <span style="font-family:var(--font-mono);font-size:0.8rem;line-height:1.2;">{{ rapiDisplayName(r) }}</span>
-                                        <span style="font-size:0.69rem;color:var(--color-primary);opacity:0.85;line-height:1.2;font-family:var(--font-mono);">{{ getPlatformName(r.platform_id) }}</span>
+                                        <!-- 候选模型列表：平台名已并入模型名（自动接口=平台名；自定义=平台名 · 属性/备注），
+                                             第二行只留上游模型名便于辨认，不再重复平台名。 -->
+                                        <span style="font-family:var(--font-mono);font-size:0.8rem;line-height:1.2;">{{ lapiModelLabel(lapiRoutesModal.lapi, r) }}</span>
+                                        <span v-if="r.model" style="font-size:0.69rem;color:var(--text-muted);opacity:0.85;line-height:1.2;font-family:var(--font-mono);">{{ r.model }}</span>
                                     </span>
                                     <span v-if="r._score > 0" style="font-size:0.7rem;opacity:0.65;margin-left:4px;align-self:center;">●</span>
                                 </button>
@@ -4898,7 +4903,14 @@
                 // One-glyph badge: O / R / A / G so the four protocols stay distinct
                 // in the narrow 协议 column (chat and responses are both "OpenAI").
                 const fmtGlyph = (f) => ({ openai: 'O', openai_responses: 'R', anthropic: 'A', gemini: 'G' }[f] || String(f || '').charAt(0).toUpperCase());
-                const rapiModal = reactive({ show: false, item: null, form: { platform_id: '', alias: '', model: '', vendor: '', series: '', version: '', suffix: '', notes: '' }, headers: [], keyIDs: [] });
+                const rapiModal = reactive({ show: false, item: null, testing: false, form: { platform_id: '', alias: '', model: '', vendor: '', series: '', version: '', suffix: '', notes: '' }, headers: [], keyIDs: [] });
+                // 能否直测：已保存模型按 id 测；未保存模型需平台 + 上游模型名。
+                const canTestRapiModal = computed(() => {
+                    if (!rapiModal.show) return false;
+                    if (rapiModal.item && rapiModal.item.id) return true;
+                    const f = rapiModal.form || {};
+                    return !!Number(f.platform_id) && !!(f.model || '').trim();
+                });
                 // Key whitelist for the RAPI modal: the platform's keys rendered as
                 // checkboxes for the currently selected platform.
                 const selectedPlatformKeys = computed(() => {
@@ -5033,6 +5045,34 @@
                     ].filter(Boolean));
                     if (alias && !derived.has(alias)) return r.alias.trim();
                     return computed || '未命名模型';
+                };
+
+                // 平台界面（API管理 → 平台详情）的模型列表：显示属性组合（厂商/系列-版本-后缀）；
+                // 四项全空则显示备注；备注也空才回退上游模型名（避免空白行）。
+                const rapiAttrCombo = (r) => (r
+                    ? computeModelName(r.vendor, r.series, r.version, r.suffix, '', '')
+                    : '');
+                const rapiAttrOrNotes = (r) => {
+                    if (!r) return '';
+                    const combo = rapiAttrCombo(r);
+                    if (combo) return combo;
+                    const notes = (r.notes || '').trim();
+                    if (notes) return notes;
+                    return (r.model || r.alias || '').trim() || '未命名模型';
+                };
+                // 接口界面（接口管理）里的模型名：
+                //   - 自动生成接口：一律只渲染平台名（模型名对客户端无意义，链上全是同平台模型）
+                //   - 自定义接口：平台名 + 属性名/备注名（属性组合优先，四项全空取备注）
+                // 用于列表的「当前路由模型」「Key 链路」与详情页路由链。
+                const lapiModelLabel = (lapi, r) => {
+                    if (!r) return '';
+                    const pname = (getPlatformName(r.platform_id) || '').trim();
+                    if (isAutoLapi(lapi)) {
+                        return pname || rapiDisplayName(r);
+                    }
+                    const own = rapiAttrCombo(r) || (r.notes || '').trim()
+                        || (r.model || r.alias || '').trim() || '未命名模型';
+                    return pname ? `${pname} · ${own}` : own;
                 };
 
                 // 日志里的模型键：网关 RecordUpstreamSent 写的是 "alias [平台名]"
@@ -6683,14 +6723,36 @@
                     }
                 };
 
+                // 直测模型（/api/rapis/test）。rapi 为已保存行时带 rapi_id；为 null（弹窗里的
+                // 新模型）或编辑中，按当前表单的平台 + 模型名探测，未保存也能测出模型名是否可用。
                 const testRapiInPage = async (rapi) => {
-                    if (!rapi || rapi._testing) return;
-                    rapi._testing = true;
+                    if (rapiModal.testing) return;
+                    const f = rapiModal.form || {};
+                    // 协议不从表单 supported_formats 传：那是 JSON 数组串，不是单个
+                    // format；留空由后端按平台声明挑（openai 优先）。
+                    const headers = rapiModal.headers.filter(h => h.key && h.key.trim() !== '');
+                    // key_id: 勾选的第一把；没勾（= 用全部）就退到该平台第一把 Key。
+                    // 平台级 token 常常是空的（凭据在 credential 表），传 0 会让直测必然失败。
+                    const keyId = (rapiModal.keyIDs && rapiModal.keyIDs[0])
+                        || (selectedPlatformKeys.value[0] && selectedPlatformKeys.value[0].id)
+                        || 0;
+                    const payload = {
+                        rapi_id: rapi ? rapi.id : 0,
+                        platform_id: Number(f.platform_id) || 0,
+                        model: (f.model || '').trim(),
+                        key_id: keyId,
+                        custom_headers: headers.length ? JSON.stringify(headers) : ''
+                    };
+                    if (!payload.rapi_id && (!payload.platform_id || !payload.model)) {
+                        showToast('无法测试', '请先选择平台并填写上游模型名', 'warning');
+                        return;
+                    }
+                    rapiModal.testing = true;
                     try {
                         const r = await fetch('/api/rapis/test', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ rapi_id: rapi.id })
+                            body: JSON.stringify(payload)
                         });
                         const d = await r.json().catch(() => ({}));
                         if (r.ok) {
@@ -6701,7 +6763,7 @@
                     } catch (e) {
                         showToast('测试失败', '网络请求失败', 'error');
                     } finally {
-                        rapi._testing = false;
+                        rapiModal.testing = false;
                     }
                 };
 
@@ -7277,6 +7339,7 @@
                 // RAPI CRUD
                 const openRapiModal = (item, presetPlatformId = 0) => {
                     rapiModal.item = item;
+                    rapiModal.testing = false;
                     if (item) {
                         rapiModal.form = { ...item };
                         try {
@@ -8911,7 +8974,7 @@
                     // Detail view (详情页)
                     detail, openDetail, closeDetail,
                     platformDetail, lapiDetail,
-                    computeModelName, rapiDisplayName, rapiLogKey, lapisForRapi,
+                    computeModelName, rapiDisplayName, rapiAttrOrNotes, lapiModelLabel, rapiLogKey, lapisForRapi,
 
                     // Fixed top bar: unread / search / keys / add chain / update
                     appVersion, unread, totalUnread, unreadItems, unreadCounts, unreadPanelOpen, unreadGrouped, markMenuRead, markAllRead, markItemRead, openUnreadItem, unreadDotColor, unreadTitleColor, unreadTime, unreadRelTime, unreadFullTime,
@@ -8975,7 +9038,7 @@
                     copyKeyToken,
                     platformModal, openPlatformModal, closePlatformModal, probePlatformFormats, savePlatform, deletePlatform, togglePlatform, restorePlatform, fetchPlatformModels,
                     fmtOptions, fmtLabel, fmtGlyph,
-                    rapiModal, openRapiModal, closeRapiModal, saveRapi, deleteRapi, toggleRapi, restoreRapi,
+                    rapiModal, canTestRapiModal, openRapiModal, closeRapiModal, saveRapi, deleteRapi, toggleRapi, restoreRapi,
                     testRapiInPlayground,
                     selectedPlatformKeys, rapiKeySelectionLabel,
                     // Key ↔ Model linkage

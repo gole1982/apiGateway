@@ -395,7 +395,7 @@ func (m *harnessModel) complete(ctx context.Context, canonical []byte) ([]byte, 
 			}
 		}
 	} else {
-		target, status, tErr := resolveRAPITestTarget(m.rapiID, m.keyID, format)
+		target, status, tErr := resolveRAPITestTarget(m.rapiID, 0, m.keyID, "", format, "")
 		if tErr != nil {
 			return nil, status, tErr
 		}
