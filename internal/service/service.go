@@ -1108,6 +1108,8 @@ func createWebHandler() http.Handler {
 				return
 			}
 
+			// 删前先反查它挂在哪些接口上：删完归属就没了，空自动接口清理要用。
+			affectedLAPIs := lapiIDsForRAPIs([]int64{rapiID})
 			if force || sync {
 				// Cascade delete: remove LAPI references + metrics + RAPI
 				if err := store.A().DeleteRAPICascade(rapiID); err != nil {
@@ -1123,6 +1125,7 @@ func createWebHandler() http.Handler {
 				}
 				proxyGateway.InvalidateRAPI(rapiID)
 			}
+			pruneEmptyAutoLAPIs(affectedLAPIs)
 			w.Write([]byte(`{"success":true}`))
 		}
 	})
@@ -2246,13 +2249,18 @@ func createWebHandler() http.Handler {
 				// Cascade delete: platform + all child RAPIs + references + keys
 				// Invalidate all child RAPIs in scheduler first
 				rapis, _ := store.A().GetRAPIsByPlatform(pID)
+				rapiIDs := make([]int64, 0, len(rapis))
 				for _, rapi := range rapis {
 					proxyGateway.InvalidateRAPI(rapi.ID)
+					rapiIDs = append(rapiIDs, rapi.ID)
 				}
+				// 级联删模型前先记下受影响接口：删完就查不到归属了。
+				affectedLAPIs := lapiIDsForRAPIs(rapiIDs)
 				if err := store.A().DeletePlatformCascade(pID); err != nil {
 					writeJSONError(w, 500, err)
 					return
 				}
+				pruneEmptyAutoLAPIs(affectedLAPIs)
 			} else {
 				// Non-force: only succeeds if no child RAPIs exist
 				if err := store.A().DeletePlatform(pID); err != nil {
@@ -4004,6 +4012,70 @@ func detachRAPIFromOtherLAPIs(rapiID, keepLAPIID int64) {
 		logger.DefaultConsole().Info("service", "[AUTO-MAP] rapi detached from lapi",
 			"rapi_id", rapiID, "lapi_id", lapiID)
 	}
+}
+
+// pruneEmptyAutoLAPIs 删除删完模型后变空的自动接口。
+//
+// 背景：模型被删除（含级联删平台）后，它在自动接口调用链里的那行随
+// lapi_rapi_order 一起消失，但接口本身还留着一条零成员的自动接口 ——
+// 面板的接口列表越用越长，全是空壳。自动接口（source=auto）是模型身份
+// 派生的产物，没有成员就没有存在意义；自定义接口（source=custom）是用户
+// 手工建的，链空了也保留。
+//
+// lapiIDs 是删除前反查到的受影响接口（删完就查不到归属了，所以调用方要先取）。
+// 读该接口的链判断是否为空；空则删接口。任何一步失败只记日志、不阻断删除
+// （模型已经删了，清理是善后）。
+func pruneEmptyAutoLAPIs(lapiIDs []int64) {
+	if len(lapiIDs) == 0 {
+		return
+	}
+	seen := make(map[int64]bool, len(lapiIDs))
+	for _, lapiID := range lapiIDs {
+		if seen[lapiID] {
+			continue
+		}
+		seen[lapiID] = true
+		lapi, err := store.A().GetLAPIByID(lapiID)
+		if err != nil || lapi == nil {
+			continue // 接口已不存在（或读失败）——没什么可清
+		}
+		if lapi.Source == "custom" {
+			continue // 自定义接口是用户手工编的，链空也不删
+		}
+		chain, err := store.A().GetLAPIRAPIMapping(lapiID)
+		if err != nil {
+			logger.DefaultConsole().Error("service", "[AUTO-MAP] prune empty: read chain failed",
+				"lapi_id", lapiID, "error", err.Error())
+			continue
+		}
+		if len(chain) > 0 {
+			continue // 链上还有别的模型
+		}
+		if err := store.A().DeleteLAPI(lapiID); err != nil {
+			logger.DefaultConsole().Error("service", "[AUTO-MAP] prune empty: delete failed",
+				"lapi_id", lapiID, "error", err.Error())
+			continue
+		}
+		logger.DefaultConsole().Info("service", "[AUTO-MAP] empty auto lapi pruned",
+			"lapi_id", lapiID, "alias", lapi.Alias)
+	}
+}
+
+// lapiIDsForRAPIs 删除前批量反查一批模型挂在哪些接口上（清理空自动接口用）。
+// 单个模型反查失败只跳过它；全失败就返回已取到的部分。
+func lapiIDsForRAPIs(rapiIDs []int64) []int64 {
+	if len(rapiIDs) == 0 {
+		return nil
+	}
+	var out []int64
+	for _, rapiID := range rapiIDs {
+		ids, err := store.A().GetLAPIIDsForRAPI(rapiID)
+		if err != nil {
+			continue
+		}
+		out = append(out, ids...)
+	}
+	return out
 }
 
 func writeJSONError(w http.ResponseWriter, status int, err error) {
