@@ -303,11 +303,15 @@ func (db *DB) EnsureDynamicPlatformKey(platformID int64) (int64, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
+	// sort_order 追加到轮换序末尾（与 AddPlatformKey 同口径）。不写的话占位行落在
+	// 建表默认值 0，与真实第一把 Key 同号，读取按 sort_order,id 重排时会把真实 Key
+	// 的序号整体后移一位。
 	if _, err := db.conn.Exec(`
-		INSERT INTO credential (platform_id, token_hash, token, label, enabled)
-		SELECT ?, NULL, '', 'dynamic', 1
+		INSERT INTO credential (platform_id, token_hash, token, label, enabled, sort_order)
+		SELECT ?, NULL, '', 'dynamic', 1,
+		       COALESCE((SELECT MAX(sort_order)+1 FROM credential WHERE platform_id = ?), 0)
 		WHERE NOT EXISTS (SELECT 1 FROM credential WHERE platform_id = ? AND token = '')
-	`, platformID, platformID); err != nil {
+	`, platformID, platformID, platformID); err != nil {
 		return 0, fmt.Errorf("ensure dynamic credential failed: %w", err)
 	}
 

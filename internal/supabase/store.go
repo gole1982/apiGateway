@@ -431,22 +431,32 @@ func (r credRow) toPlatformKey(dec func(string) string) models.PlatformKey {
 }
 
 func (s *Store) GetPlatformKeys(platformID int64) ([]models.PlatformKey, error) {
-	q := "select=*&platform_id=eq." + strconv.FormatInt(platformID, 10) + "&order=sort_order.asc"
+	q := "select=*&platform_id=eq." + strconv.FormatInt(platformID, 10) + "&order=sort_order.asc,id.asc"
 	return s.queryCreds(q)
 }
 
 func (s *Store) GetAllPlatformKeys() ([]models.PlatformKey, error) {
-	return s.queryCreds("select=*&order=platform_id.asc,sort_order.asc")
+	return s.queryCreds("select=*&order=platform_id.asc,sort_order.asc,id.asc")
 }
 
+// queryCreds 读回凭据并把 KeyIndex 归为平台内的展示序号（0 起，按 sort_order,id
+// 排序后的位置）—— 与本地 scanCredentialRows 完全同口径。
+//
+// 不直接用 sort_order 列：历史数据里重复的 sort_order（旧 AddPlatformKey 恒写 0）
+// 会让多把 Key 同号，调度器按 KeyIndex 排序时轮换顺序退化成未定义。重排行号让
+// 脏数据也能读出确定的顺序，无需先做数据迁移。
 func (s *Store) queryCreds(q string) ([]models.PlatformKey, error) {
 	var rows []credRow
 	if err := s.call(http.MethodGet, tblCred, q, nil, &rows); err != nil {
 		return nil, err
 	}
 	out := make([]models.PlatformKey, 0, len(rows))
+	idxByPlatform := map[int64]int{}
 	for _, r := range rows {
-		out = append(out, r.toPlatformKey(s.dec))
+		k := r.toPlatformKey(s.dec)
+		k.KeyIndex = idxByPlatform[k.PlatformID]
+		idxByPlatform[k.PlatformID]++
+		out = append(out, k)
 	}
 	return out, nil
 }
@@ -475,20 +485,56 @@ func keyRow(k *models.PlatformKey) map[string]any {
 	}
 }
 
+// nextCredSortOrder 返回该平台下一个轮换序号（现有最大 sort_order + 1，空平台为 0）。
+// 与本地 AddPlatformKey 的 COALESCE(MAX(sort_order)+1, 0) 同口径：新增 Key 追加到
+// 轮换序末尾。旧实现直接写调用方传入的 KeyIndex（面板不传 → 恒 0），每次添加都
+// 写 sort_order=0，多把 Key 全是 0，调度器按 KeyIndex 排序时轮换顺序退化成未定义。
+func (s *Store) nextCredSortOrder(platformID int64) (int, error) {
+	rows, err := s.callList(tblCred,
+		"select=sort_order&platform_id=eq."+strconv.FormatInt(platformID, 10))
+	if err != nil {
+		return 0, err
+	}
+	max := -1
+	for _, r := range rows {
+		switch v := r["sort_order"].(type) {
+		case float64:
+			if int(v) > max {
+				max = int(v)
+			}
+		case int:
+			if v > max {
+				max = v
+			}
+		}
+	}
+	return max + 1, nil
+}
+
 func (s *Store) AddPlatformKey(k *models.PlatformKey) error {
+	next, err := s.nextCredSortOrder(k.PlatformID)
+	if err != nil {
+		return err
+	}
 	row := keyRow(k)
+	row["sort_order"] = next
 	row["token"] = s.enc(k.Token)
 	var out []map[string]any
 	if err := s.call(http.MethodPost, tblCred, "", row, &out); err != nil {
 		return err
 	}
 	k.ID = f64ToID(out)
+	k.KeyIndex = next // 与本地 AddPlatformKey 一样回填位置
 	s.changed()
 	return nil
 }
 
+// UpdatePlatformKey 只更新可编辑属性，不动 sort_order：面板提交的单键编辑
+// （标签/启用/免费/到期）不带 KeyIndex，写进去会把轮换序号清成 0（本地实现
+// 的 UPDATE 同样不含 sort_order 列）。
 func (s *Store) UpdatePlatformKey(k *models.PlatformKey) error {
 	row := keyRow(k)
+	delete(row, "sort_order")
 	row["token"] = s.enc(k.Token)
 	if err := s.patchOne(tblCred, k.ID, row); err != nil {
 		return err
@@ -669,6 +715,10 @@ func (s *Store) SetPlatformKeys(platformID int64, keys []models.PlatformKey) err
 		for i := range keys {
 			row := keyRow(&keys[i])
 			row["platform_id"] = platformID
+			// 轮换序号取切片位置（0..N-1），与本地 SetPlatformKeys 的 sort_order=i 同口径。
+			// 旧实现写调用方传入的 KeyIndex（面板整表保存不回传它 → 恒 0），保存一次
+			// 就把所有 Key 的轮换序号压成同一个值。
+			row["sort_order"] = i
 			row["token"] = s.enc(keys[i].Token)
 			rows = append(rows, row)
 		}
