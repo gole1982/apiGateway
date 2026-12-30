@@ -1,10 +1,75 @@
 package db
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
+	"fmt"
 	"strings"
 	"time"
 )
+
+// SettingDeviceCode 是本设备代码（v4 设备归属）的 settings 键。
+// 空串 = 尚未设置；导出/推送时由 service 层生成并写回。
+const SettingDeviceCode = "device_code"
+
+// deviceCodeLocked 读设备代码，**调用方已持 db.mu**。
+func (db *DB) deviceCodeLocked() string {
+	var v string
+	if err := db.conn.QueryRow(`SELECT value FROM settings WHERE key = ?`, SettingDeviceCode).Scan(&v); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+// DeviceCode 读设备代码（持读锁）。
+func (db *DB) DeviceCode() string {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.deviceCodeLocked()
+}
+
+// EnsureDeviceCode 原子读取或创建本设备代码。代码只在本地生成，绝不来自请求体。
+func (db *DB) EnsureDeviceCode() (string, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if code := db.deviceCodeLocked(); code != "" {
+		return code, nil
+	}
+	var raw [6]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate device code: %w", err)
+	}
+	code := "dev-" + hex.EncodeToString(raw[:])
+	if _, err := db.conn.Exec(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO NOTHING`, SettingDeviceCode, code, time.Now()); err != nil {
+		return "", fmt.Errorf("save device code: %w", err)
+	}
+	if got := db.deviceCodeLocked(); got != "" {
+		return got, nil
+	}
+	return "", fmt.Errorf("device code was not persisted")
+}
+
+// NormalizeLegacyDeviceOwnership 一次性把升级前的空归属行归到本设备。
+// 同步插入的新行必须显式写 origin_device，不能再依赖本函数认领。
+func (db *DB) NormalizeLegacyDeviceOwnership() error {
+	code, err := db.EnsureDeviceCode()
+	if err != nil {
+		return err
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	for _, table := range deviceAllTables {
+		if !tableExists(db.conn, table) {
+			continue
+		}
+		if _, err := db.conn.Exec(`UPDATE `+table+` SET origin_device=? WHERE origin_device=''`, code); err != nil {
+			return fmt.Errorf("normalize %s origin_device: %w", table, err)
+		}
+	}
+	return nil
+}
 
 // GetSetting 读取一条设置；不存在返回空串、无错误。
 func (db *DB) GetSetting(key string) (string, error) {

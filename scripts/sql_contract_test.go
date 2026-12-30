@@ -176,6 +176,9 @@ func TestSchemaV2BundleContractMatchesGoStructs(t *testing.T) {
 	// v3 的对等校验在 TestSchemaV3BundleContractMatchesGoStructs。
 	delete(allowed, "muid")
 	delete(allowed, "rapi_muid")
+	// v4 的设备归属键 origin_device 同理：v2 SQL 不产出它（那时还没有设备列）。
+	// v4 的 get_bundle 仍待落地，落地后由对应的 v4 契约测试校验。
+	delete(allowed, "origin_device")
 
 	// SQL 侧 jsonb_build_object 的键，形如 'foo', <expr>
 	body := raw
@@ -534,6 +537,10 @@ func TestSchemaV3BundleContractMatchesGoStructs(t *testing.T) {
 	addFields(bundle.LAPI{})
 	addFields(bundle.LAPIRapiOrder{})
 	addFields(bundle.CredentialBinding{})
+	// v4 的设备归属键 origin_device 不在 v3 SQL 里（v3 没有设备列），
+	// 与上面对 muid 的剔除同理由：结构体先加了字段不该把 v3 契约打红。
+	// v4 get_bundle 落地后由 v4 契约测试校验这个键。
+	delete(allowed, "origin_device")
 
 	body := raw
 	if i := strings.Index(body, "CREATE OR REPLACE FUNCTION get_bundle"); i >= 0 {

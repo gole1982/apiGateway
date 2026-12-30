@@ -215,6 +215,12 @@ func setupTestDB(t *testing.T) *DB {
 	// 直接调对应迁移，保持单连接。
 	instance.migrateAddLAPISourceColumn()
 	instance.migrateAddMUID()
+	if err := instance.migrateDeviceOwnership(); err != nil {
+		t.Fatalf("device migration: %v", err)
+	}
+	if err := instance.NormalizeLegacyDeviceOwnership(); err != nil {
+		t.Fatalf("normalize device ownership: %v", err)
+	}
 
 	t.Cleanup(func() {
 		conn.Close()

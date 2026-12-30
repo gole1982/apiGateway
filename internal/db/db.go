@@ -355,6 +355,16 @@ func initAtPath(dbPath string) error {
 	// 表重建只保留它自己列清单里的列，排在它前面的加列会被拆掉。
 	instance.migrateAddMUID()
 
+	// Migration: v4 设备归属隔离（origin_device / local_disabled + 设备隔离唯一索引）。
+	// 必须排在 migrateNaturalKeys / migrateAddMUID 之后：那两条链会重建表，
+	// 只保留各自列清单里的列，排在它们前面的加列会被拆掉。
+	if err := instance.migrateDeviceOwnership(); err != nil {
+		return fmt.Errorf("migrateDeviceOwnership: %w", err)
+	}
+	if err := instance.NormalizeLegacyDeviceOwnership(); err != nil {
+		return fmt.Errorf("normalize device ownership: %w", err)
+	}
+
 	// Migration: rapi 目录判定的冷却状态（见 catalog_state.go）。
 	instance.migrateCatalogState()
 

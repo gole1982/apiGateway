@@ -29,14 +29,24 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 
 	out := &bundle.Bundle{}
 
+	// v4：''=本设备/历史行，导出时归一到当前设备代码，保证与中心_own_行同键。
+	deviceCode := db.deviceCodeLocked()
+	normOrigin := func(o string) string {
+		if o == "" {
+			return deviceCode
+		}
+		return o
+	}
+
 	// ---- platform ----
 	rows, err := db.conn.Query(`SELECT id, name, base_url, token, last_token_fetch, enabled,
 		notes, supported_formats, format_endpoints, custom_headers,
-		login_account, sort_order FROM platform ORDER BY sort_order, id`)
+		login_account, sort_order, COALESCE(origin_device, '') FROM platform ORDER BY sort_order, id`)
 	if err != nil {
 		return nil, fmt.Errorf("export platform: %w", err)
 	}
 	platBaseURL := make(map[int64]string)
+	platOrigin := make(map[int64]string)
 	for rows.Next() {
 		var (
 			id, enabled, sortOrder int64
@@ -46,9 +56,10 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			notes, formats         string
 			endpoints, hdrs        string
 			loginAcc               string
+			origin                 string
 		)
 		if err := rows.Scan(&id, &name, &baseURL, &token, &lastFetch, &enabled, &notes,
-			&formats, &endpoints, &hdrs, &loginAcc, &sortOrder); err != nil {
+			&formats, &endpoints, &hdrs, &loginAcc, &sortOrder, &origin); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("export platform scan: %w", err)
 		}
@@ -63,12 +74,14 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			ltf = &t
 		}
 		out.Platforms = append(out.Platforms, bundle.Platform{
-			BaseURL: baseURL, Name: name, Token: ct, LastTokenFetch: ltf,
+			OriginDevice: normOrigin(origin),
+			BaseURL:      baseURL, Name: name, Token: ct, LastTokenFetch: ltf,
 			Enabled: enabled != 0, Notes: notes, SupportedFormats: formats,
 			FormatEndpoints: endpoints, CustomHeaders: hdrs,
 			LoginAccount: loginAcc, SortOrder: int(sortOrder),
 		})
 		platBaseURL[id] = baseURL
+		platOrigin[id] = normOrigin(origin)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -103,7 +116,8 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			exp = &t
 		}
 		out.Credentials = append(out.Credentials, bundle.Credential{
-			TokenHash: hash, PlatformBaseURL: platBaseURL[pid], SortOrder: int(sortOrder),
+			OriginDevice: platOrigin[pid],
+			TokenHash:    hash, PlatformBaseURL: platBaseURL[pid], SortOrder: int(sortOrder),
 			Token: ct, Label: label, Enabled: enabled != 0, ExpiresAt: exp, IsFree: isFree != 0,
 		})
 		credHash[id] = hash
@@ -126,6 +140,7 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 	rapiBaseURL := make(map[int64]string) // rapi.id → platform.base_url
 	rapiModel := make(map[int64]string)   // rapi.id → model
 	rapiMUID := make(map[int64]string)    // rapi.id → muid（v3 契约引用键）
+	rapiOrigin := make(map[int64]string)  // rapi.id → 归属设备（随平台）
 	for rows.Next() {
 		var (
 			id, pid, enabled, sortOrder  int64
@@ -145,6 +160,7 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			return nil, fmt.Errorf("export rapi scan: %w", err)
 		}
 		out.RAPIs = append(out.RAPIs, bundle.RAPI{
+			OriginDevice:    platOrigin[pid],
 			PlatformBaseURL: platBaseURL[pid], Model: model, MUID: muid, Alias: alias,
 			Enabled: enabled != 0, BaseCost: int(baseCost), HighCost: int(highCost),
 			RPMLimit: int(rpm), RPHLimit: int(rph), RPDLimit: int(rpd),
@@ -156,6 +172,7 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 		rapiBaseURL[id] = platBaseURL[pid]
 		rapiModel[id] = model
 		rapiMUID[id] = muid
+		rapiOrigin[id] = platOrigin[pid]
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -166,10 +183,11 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 	// v3：手工接口（source=custom）不进契约——仅各端侧本地生效。
 	// 空串（未回填的历史行）按四段身份推断：有身份 = auto（进契约）。
 	rows, err = db.conn.Query(`SELECT alias, notes, enabled, vendor, series, model_name,
-		version, suffix, COALESCE(source, '') FROM lapi ORDER BY alias`)
+		version, suffix, COALESCE(source, ''), COALESCE(origin_device, '') FROM lapi ORDER BY alias`)
 	if err != nil {
 		return nil, fmt.Errorf("export lapi: %w", err)
 	}
+	lapiOrigin := make(map[string]string) // lapi.alias → 归属设备
 	for rows.Next() {
 		var (
 			enabled            int64
@@ -178,8 +196,9 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			modelName, version string
 			suffix             string
 			source             string
+			origin             string
 		)
-		if err := rows.Scan(&alias, &notes, &enabled, &vendor, &series, &modelName, &version, &suffix, &source); err != nil {
+		if err := rows.Scan(&alias, &notes, &enabled, &vendor, &series, &modelName, &version, &suffix, &source, &origin); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("export lapi scan: %w", err)
 		}
@@ -194,10 +213,12 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			continue // 手工接口仅本地，不进 bundle
 		}
 		out.LAPIs = append(out.LAPIs, bundle.LAPI{
-			Alias: alias, Notes: notes, Enabled: enabled != 0, Vendor: vendor,
+			OriginDevice: normOrigin(origin),
+			Alias:        alias, Notes: notes, Enabled: enabled != 0, Vendor: vendor,
 			Series: series, ModelName: modelName, Version: version, Suffix: suffix,
 			Source: source,
 		})
+		lapiOrigin[alias] = normOrigin(origin)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -235,6 +256,7 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			continue
 		}
 		out.Bindings = append(out.Bindings, bundle.CredentialBinding{
+			OriginDevice:    rapiOrigin[rapiID],
 			PlatformBaseURL: baseURL, Model: model, RAPIMUID: rapiMUID[rapiID], TokenHash: hash,
 			RPMLimit: int(rpm), RPHLimit: int(rph), RPDLimit: int(rpd),
 			TPMLimit: int(tpm), TPHLimit: int(tph), TPDLimit: int(tpd),
@@ -269,7 +291,8 @@ func (db *DB) ExportBundle() (*bundle.Bundle, error) {
 			return nil, fmt.Errorf("export lapi_rapi_order scan: %w", err)
 		}
 		out.LAPIRapiOrder = append(out.LAPIRapiOrder, bundle.LAPIRapiOrder{
-			LAPIAlias: alias, RAPIPlatformBaseURL: baseURL, RAPIModel: model,
+			OriginDevice: lapiOrigin[alias],
+			LAPIAlias:    alias, RAPIPlatformBaseURL: baseURL, RAPIModel: model,
 			RAPIMUID: muid, OrderIndex: int(orderIndex),
 		})
 	}

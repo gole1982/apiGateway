@@ -115,14 +115,19 @@ type EndpointCredential struct {
 // PlatformKey represents one API key (token) belonging to a Platform.
 // A platform may have multiple keys for load-spreading / failover.
 type PlatformKey struct {
-	ID         int64     `json:"id"`
-	PlatformID int64     `json:"platform_id"`
-	KeyIndex   int       `json:"key_index"` // 0-based ordering within the platform
-	Token      string    `json:"token"`
-	Label      string    `json:"label,omitempty"`
-	Enabled    bool      `json:"enabled"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID         int64 `json:"id"`
+	PlatformID int64 `json:"platform_id"`
+	// OriginDevice 是 v4 设备归属：''=本设备（含历史行），其它=它设备镜像行。
+	OriginDevice string `json:"origin_device,omitempty"`
+	// LocalDisabled 是本地屏蔽标记（仅对它设备行有意义）：不上传、不进契约，
+	// 运行时按 enabled && !local_disabled 判定可用。
+	LocalDisabled bool      `json:"local_disabled,omitempty"`
+	KeyIndex      int       `json:"key_index"` // 0-based ordering within the platform
+	Token         string    `json:"token"`
+	Label         string    `json:"label,omitempty"`
+	Enabled       bool      `json:"enabled"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 	// FailureType classifies the last observed failure: 0=none, 1=temporary(429/5xx), 2=permanent(401/402/403).
 	// Set by the gateway on upstream errors; cleared on success or manual probe reset.
 	FailureType   int        `json:"failure_type"`
@@ -144,8 +149,11 @@ type Platform struct {
 	ID      int64  `json:"id"`
 	Name    string `json:"name"`
 	BaseURL string `json:"base_url"`
-	Token   string `json:"token"`
-	Notes   string `json:"notes"`
+	// OriginDevice / LocalDisabled 见 PlatformKey 同名字段（v4 设备归属）。
+	OriginDevice  string `json:"origin_device,omitempty"`
+	LocalDisabled bool   `json:"local_disabled,omitempty"`
+	Token         string `json:"token"`
+	Notes         string `json:"notes"`
 	// CustomHeaders stores platform-level HTTP headers sent with every upstream request
 	// for all RAPIs under this platform. Same JSON format as RAPI.CustomHeaders.
 	CustomHeaders string `json:"custom_headers,omitempty"`
@@ -178,6 +186,8 @@ type RAPI struct {
 	ID                int64  `json:"id"`
 	Alias             string `json:"alias"`
 	Model             string `json:"model"`
+	OriginDevice      string `json:"origin_device,omitempty"`
+	LocalDisabled     bool   `json:"local_disabled,omitempty"`
 	Notes             string `json:"notes"`
 	Vendor            string `json:"vendor"`     // 厂商 (e.g. "openai", "z.ai")
 	Series            string `json:"series"`     // 系列 (e.g. "glm", "claude")
@@ -242,6 +252,8 @@ type RAPIWithPlatform struct {
 	ID                int64  `json:"id"`
 	Alias             string `json:"alias"`
 	Model             string `json:"model"`
+	OriginDevice      string `json:"origin_device,omitempty"`
+	LocalDisabled     bool   `json:"local_disabled,omitempty"`
 	Notes             string `json:"notes"`
 	Vendor            string `json:"vendor"`
 	Series            string `json:"series"`
@@ -301,15 +313,17 @@ func (r *RAPIWithPlatform) SupportsAPIFormat(format string) bool {
 }
 
 type LAPI struct {
-	ID        int64  `json:"id"`
-	Alias     string `json:"alias"`
-	Notes     string `json:"notes"`
-	Vendor    string `json:"vendor"`     // 厂商
-	Series    string `json:"series"`     // 系列
-	ModelName string `json:"model_name"` // 名 (legacy, values migrated into Suffix)
-	Version   string `json:"version"`    // 版本
-	Suffix    string `json:"suffix"`     // 后缀
-	Enabled   bool   `json:"enabled"`
+	ID            int64  `json:"id"`
+	Alias         string `json:"alias"`
+	Notes         string `json:"notes"`
+	OriginDevice  string `json:"origin_device,omitempty"`
+	LocalDisabled bool   `json:"local_disabled,omitempty"`
+	Vendor        string `json:"vendor"`     // 厂商
+	Series        string `json:"series"`     // 系列
+	ModelName     string `json:"model_name"` // 名 (legacy, values migrated into Suffix)
+	Version       string `json:"version"`    // 版本
+	Suffix        string `json:"suffix"`     // 后缀
+	Enabled       bool   `json:"enabled"`
 	// Source 区分接口的来历："auto" = 模型补全身份后自动生成/加入的接口
 	//（面板只允许调整调用节点顺序）；"custom" = 用户手工创建的自定义接口
 	//（可增删改调用链）。空串 = 历史行，读取时按四段身份回填

@@ -133,6 +133,41 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 	if env == nil {
 		return errors.New("apply bundle: nil envelope")
 	}
+	deviceCode, err := db.EnsureDeviceCode()
+	if err != nil {
+		return fmt.Errorf("apply bundle: device code: %w", err)
+	}
+	// v4 之前的测试/备份没有 origin_device；空归属仅按历史本设备数据解释。
+	for i := range env.Bundle.Platforms {
+		if env.Bundle.Platforms[i].OriginDevice == "" {
+			env.Bundle.Platforms[i].OriginDevice = deviceCode
+		}
+	}
+	for i := range env.Bundle.Credentials {
+		if env.Bundle.Credentials[i].OriginDevice == "" {
+			env.Bundle.Credentials[i].OriginDevice = deviceCode
+		}
+	}
+	for i := range env.Bundle.RAPIs {
+		if env.Bundle.RAPIs[i].OriginDevice == "" {
+			env.Bundle.RAPIs[i].OriginDevice = deviceCode
+		}
+	}
+	for i := range env.Bundle.LAPIs {
+		if env.Bundle.LAPIs[i].OriginDevice == "" {
+			env.Bundle.LAPIs[i].OriginDevice = deviceCode
+		}
+	}
+	for i := range env.Bundle.Bindings {
+		if env.Bundle.Bindings[i].OriginDevice == "" {
+			env.Bundle.Bindings[i].OriginDevice = deviceCode
+		}
+	}
+	for i := range env.Bundle.LAPIRapiOrder {
+		if env.Bundle.LAPIRapiOrder[i].OriginDevice == "" {
+			env.Bundle.LAPIRapiOrder[i].OriginDevice = deviceCode
+		}
+	}
 	if err := bundle.Validate(env); err != nil {
 		return fmt.Errorf("apply bundle: pre-apply validate: %w", err)
 	}
@@ -160,22 +195,26 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 	b := &env.Bundle
 	st.Version = env.Version
 
-	// ---- 1. platform：按 base_url upsert（v2 业务键，镜像 idx_platform_base_url）----
+	// dk 把 (origin, 自然键) 压成设备隔离键。
+	dk := func(o, k string) string { return o + "\x1f" + k }
+
+	// ---- 1. platform：按 (origin, base_url) upsert（v4 设备隔离自然键）----
 	// 先读回现有行算签名：apply 会把每行原样重写一遍，按 SQL 行数记 delta 会把
 	// 每轮同步都报成“平台全变了”（见 bundle_apply_diff.go）。
 	prevPlatSig := make(map[string]string, len(b.Platforms))
 	if prev, perr := loadPrevRows(tx, `
 		SELECT base_url, name, token, enabled, notes, supported_formats,
-		       format_endpoints, custom_headers, login_account, sort_order
+		       format_endpoints, custom_headers, login_account, sort_order, origin_device
 		FROM platform`); perr != nil {
 		return fmt.Errorf("scan platforms for delta: %w", perr)
 	} else {
 		for _, row := range prev {
-			prevPlatSig[anyText(row[0])] = rowSig(row[1], plainTokenOf(row[2]), row[3], row[4],
+			prevPlatSig[dk(anyText(row[10]), anyText(row[0]))] = rowSig(row[1], plainTokenOf(row[2]), row[3], row[4],
 				row[5], row[6], row[7], row[8], row[9])
 		}
 	}
 	platID := make(map[string]int64, len(b.Platforms))
+	// id2BaseURL 存设备隔离平台键 dk(origin,base_url)，供子表过期扫描反查。
 	id2BaseURL := make(map[int64]string, len(b.Platforms))
 	for _, p := range b.Platforms {
 		encToken, err := centerToLocal(p.Token)
@@ -189,22 +228,22 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 		}
 
 		var id int64
-		err = tx.QueryRow(`SELECT id FROM platform WHERE base_url = ?`, p.BaseURL).Scan(&id)
+		err = tx.QueryRow(`SELECT id FROM platform WHERE origin_device = ? AND base_url = ?`, p.OriginDevice, p.BaseURL).Scan(&id)
 		switch {
 		case err == nil:
 			if _, err = tx.Exec(`UPDATE platform SET
 					name=?, token=?, last_token_fetch=?, enabled=?, available=?,
 					notes=?, supported_formats=?, format_endpoints=?, custom_headers=?,
 					login_account=?,
-					sort_order=?, updated_at=?
+					sort_order=?, origin_device=?, updated_at=?
 				WHERE id=?`,
 				p.Name, encToken, p.LastTokenFetch, b2i(p.Enabled), avail,
 				p.Notes, p.SupportedFormats, p.FormatEndpoints, p.CustomHeaders,
 				p.LoginAccount,
-				p.SortOrder, now, id); err != nil {
+				p.SortOrder, p.OriginDevice, now, id); err != nil {
 				return fmt.Errorf("update platform %q: %w", p.Name, err)
 			}
-			if prevPlatSig[p.BaseURL] != platSig(p.Name, p.Token, b2i(p.Enabled), p.Notes,
+			if prevPlatSig[dk(p.OriginDevice, p.BaseURL)] != platSig(p.Name, p.Token, b2i(p.Enabled), p.Notes,
 				p.SupportedFormats, p.FormatEndpoints, p.CustomHeaders, p.LoginAccount, p.SortOrder) {
 				st.Platform.Updated++
 			}
@@ -212,11 +251,11 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 			res, err := tx.Exec(`INSERT INTO platform
 					(name, base_url, token, last_token_fetch, enabled, available, notes,
 					 supported_formats, format_endpoints, custom_headers,
-					 login_account, sort_order, created_at, updated_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+					 login_account, sort_order, origin_device, created_at, updated_at)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				p.Name, p.BaseURL, encToken, p.LastTokenFetch, b2i(p.Enabled), avail, p.Notes,
 				p.SupportedFormats, p.FormatEndpoints, p.CustomHeaders,
-				p.LoginAccount, p.SortOrder, now, now)
+				p.LoginAccount, p.SortOrder, p.OriginDevice, now, now)
 			if err != nil {
 				return fmt.Errorf("insert platform %q: %w", p.Name, err)
 			}
@@ -227,8 +266,8 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 		default:
 			return fmt.Errorf("lookup platform %q: %w", p.Name, err)
 		}
-		platID[p.BaseURL] = id
-		id2BaseURL[id] = p.BaseURL
+		platID[dk(p.OriginDevice, p.BaseURL)] = id
+		id2BaseURL[id] = dk(p.OriginDevice, p.BaseURL)
 	}
 
 	// 删除中心已不存在的平台（FK CASCADE 带走其 keys/rapis/metrics）
@@ -270,7 +309,7 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 	// 平台内轮换序号取契约里的 sort_order。两者都是普通属性，身份只由 token_hash 决定。
 	prevCredSig := make(map[string]string, len(b.Credentials))
 	if prev, perr := loadPrevRows(tx, `
-		SELECT token_hash, platform_id, token, label, enabled, sort_order, is_free
+		SELECT token_hash, platform_id, token, label, enabled, sort_order, is_free, origin_device
 		FROM credential WHERE token_hash IS NOT NULL`); perr != nil {
 		return fmt.Errorf("scan credentials for delta: %w", perr)
 	} else {
@@ -279,14 +318,14 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 			if hash == "" {
 				continue
 			}
-			prevCredSig[hash] = rowSig(row[1], plainTokenOf(row[2]), row[3], row[4], row[5], row[6])
+			prevCredSig[dk(anyText(row[7]), hash)] = rowSig(row[1], plainTokenOf(row[2]), row[3], row[4], row[5], row[6])
 		}
 	}
 	credLocalID := make(map[string]int64, len(b.Credentials))
 	credSeen := make(map[string]struct{}, len(b.Credentials))
 	for _, k := range b.Credentials {
 		hash := strings.TrimSpace(k.TokenHash)
-		pid, ok := platID[k.PlatformBaseURL]
+		pid, ok := platID[dk(k.OriginDevice, k.PlatformBaseURL)]
 		if !ok {
 			return fmt.Errorf("credential %s: platform base_url %q missing (validate should have caught)", hash, k.PlatformBaseURL)
 		}
@@ -302,28 +341,28 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 		hashArg := localHash
 
 		var id int64
-		err = tx.QueryRow(`SELECT id FROM credential WHERE token_hash = ?`, hash).Scan(&id)
+		err = tx.QueryRow(`SELECT id FROM credential WHERE origin_device = ? AND token_hash = ?`, k.OriginDevice, hash).Scan(&id)
 		switch {
 		case err == nil:
 			if _, err = tx.Exec(`UPDATE credential SET
 					platform_id=?, token=?, label=?, enabled=?, sort_order=?,
 					failure_type=0, failure_reason='', failed_at=NULL,
-					expires_at=?, is_free=?, updated_at=?
+					expires_at=?, is_free=?, origin_device=?, updated_at=?
 				WHERE id=?`,
 				pid, encToken, k.Label, b2i(k.Enabled), k.SortOrder,
-				k.ExpiresAt, b2i(k.IsFree), now, id); err != nil {
+				k.ExpiresAt, b2i(k.IsFree), k.OriginDevice, now, id); err != nil {
 				return wrapCredErr(fmt.Errorf("update credential %s: %w", hash, err))
 			}
-			if prevCredSig[hash] != credSig(pid, plainToken, k.Label, b2i(k.Enabled), k.SortOrder, b2i(k.IsFree)) {
+			if prevCredSig[dk(k.OriginDevice, hash)] != credSig(pid, plainToken, k.Label, b2i(k.Enabled), k.SortOrder, b2i(k.IsFree)) {
 				st.Credential.Updated++
 			}
 		case errors.Is(err, sql.ErrNoRows):
 			res, err := tx.Exec(`INSERT INTO credential
 					(platform_id, sort_order, token_hash, token, label, enabled,
-					 expires_at, is_free, created_at, updated_at)
-				VALUES (?,?,?,?,?,?, ?,?,?,?)`,
+					 expires_at, is_free, origin_device, created_at, updated_at)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 				pid, k.SortOrder, hashArg, encToken, k.Label, b2i(k.Enabled),
-				k.ExpiresAt, b2i(k.IsFree), now, now)
+				k.ExpiresAt, b2i(k.IsFree), k.OriginDevice, now, now)
 			if err != nil {
 				return wrapCredErr(fmt.Errorf("insert credential %s: %w", hash, err))
 			}
@@ -334,26 +373,27 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 		default:
 			return fmt.Errorf("lookup credential %s: %w", hash, err)
 		}
-		credLocalID[hash] = id
-		credSeen[hash] = struct{}{}
+		credLocalID[dk(k.OriginDevice, hash)] = id
+		credSeen[dk(k.OriginDevice, hash)] = struct{}{}
 	}
 
 	// 删除中心已不存在的凭据（FK 级联清绑定/缓存）
 	var staleCreds []int64
-	idRows, err := tx.Query(`SELECT id, token_hash FROM credential WHERE token_hash IS NOT NULL`)
+	idRows, err := tx.Query(`SELECT id, token_hash, origin_device FROM credential WHERE token_hash IS NOT NULL`)
 	if err != nil {
 		return fmt.Errorf("scan credentials: %w", err)
 	}
 	for idRows.Next() {
 		var (
-			id   int64
-			hash sql.NullString
+			id     int64
+			hash   sql.NullString
+			origin string
 		)
-		if err = idRows.Scan(&id, &hash); err != nil {
+		if err = idRows.Scan(&id, &hash, &origin); err != nil {
 			idRows.Close()
 			return fmt.Errorf("scan credentials: %w", err)
 		}
-		if _, keep := credSeen[strings.TrimSpace(hash.String)]; !keep {
+		if _, keep := credSeen[dk(origin, strings.TrimSpace(hash.String))]; !keep {
 			staleCreds = append(staleCreds, id)
 		}
 	}
@@ -372,13 +412,15 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 	//
 	// 绑定先按端点归拢：bundle.Bindings 里的 (端点自然键, token_hash) 解析成本地
 	// credential id；某端点没有任何绑定条目 = 绑定该平台全部凭据（空 CSV 语义）。
+	// v4：epKey 首字段是**设备隔离平台键** dk(origin,base_url)，不是裸 base_url。
+	// 这样同 base_url 不同设备的端点/绑定天然分开。
 	type epKey struct{ baseURL, model string }
 	bindingsByEP := make(map[epKey][]string, len(b.Bindings))
 	credIDsByEP := make(map[epKey][]int64, len(b.Bindings))
 	for _, bd := range b.Bindings {
-		ek := epKey{bd.PlatformBaseURL, bd.Model}
+		ek := epKey{dk(bd.OriginDevice, bd.PlatformBaseURL), bd.Model}
 		bindingsByEP[ek] = append(bindingsByEP[ek], strings.TrimSpace(bd.TokenHash))
-		cid, ok := credLocalID[strings.TrimSpace(bd.TokenHash)]
+		cid, ok := credLocalID[dk(bd.OriginDevice, strings.TrimSpace(bd.TokenHash))]
 		if !ok {
 			return fmt.Errorf("binding (%s,%s): credential %s missing (validate should have caught)",
 				bd.PlatformBaseURL, bd.Model, bd.TokenHash)
@@ -413,12 +455,12 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 	rapiIDByEP := make(map[epKey]int64, len(b.RAPIs))
 	rapiIDByMUID := make(map[string]int64, len(b.RAPIs))
 	for _, r := range b.RAPIs {
-		pid, ok := platID[r.PlatformBaseURL]
+		pid, ok := platID[dk(r.OriginDevice, r.PlatformBaseURL)]
 		if !ok {
 			return fmt.Errorf("rapi %q: platform base_url %q missing (validate should have caught)", r.Alias, r.PlatformBaseURL)
 		}
 		// 端点的本地 credential id CSV：无绑定条目 = 空 = 平台全部凭据
-		ids := credIDsByEP[epKey{r.PlatformBaseURL, r.Model}]
+		ids := credIDsByEP[epKey{dk(r.OriginDevice, r.PlatformBaseURL), r.Model}]
 		var localKeyIDs string
 		if len(ids) > 0 {
 			parts := make([]string, len(ids))
@@ -453,14 +495,14 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 						rpm_limit=?, rph_limit=?, rpd_limit=?, tpm_limit=?, tph_limit=?, tpd_limit=?,
 						time_period_rules=?, supported_formats=?, custom_headers=?,
 						source=?, series=?, model_name=?, version=?, vendor=?, suffix=?,
-						notes=?, sort_order=?, updated_at=?
+						notes=?, sort_order=?, origin_device=?, updated_at=?
 					WHERE id=?`,
 					r.Alias, r.Model, pid, b2i(r.Enabled),
 					r.BaseCost, r.HighCost,
 					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
 					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders,
 					r.Source, r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix,
-					r.Notes, r.SortOrder, now, id); err != nil {
+					r.Notes, r.SortOrder, r.OriginDevice, now, id); err != nil {
 					return fmt.Errorf("update rapi muid %s: %w", muid, err)
 				}
 				if _, err = tx.Exec(`UPDATE lapi_rapi_order SET rapi_muid = ? WHERE rapi_id = ?`, muid, id); err != nil {
@@ -487,14 +529,14 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 						rpm_limit=?, rph_limit=?, rpd_limit=?, tpm_limit=?, tph_limit=?, tpd_limit=?,
 						time_period_rules=?, supported_formats=?, custom_headers=?,
 						source=?, series=?, model_name=?, version=?, vendor=?, suffix=?,
-						notes=?, sort_order=?, muid=?, updated_at=?
+						notes=?, sort_order=?, muid=?, origin_device=?, updated_at=?
 					WHERE id=?`,
 					r.Alias, b2i(r.Enabled),
 					r.BaseCost, r.HighCost,
 					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
 					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders,
 					r.Source, r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix,
-					r.Notes, r.SortOrder, muid, now, id); err != nil {
+					r.Notes, r.SortOrder, muid, r.OriginDevice, now, id); err != nil {
 					return fmt.Errorf("update rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
 				}
 				if prevRapiByNatural[anyText(pid)+"\x1f"+r.Model] != wantSig(muid) {
@@ -508,26 +550,16 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 			// 全新行：带中心 MUID 插入；唯一索引撞号（极小概率，本地已生成同号）
 			// → 重新生成来者（保行、换号）。
 			for attempt := 0; attempt < 5; attempt++ {
-				res, ierr := tx.Exec(`INSERT INTO rapi
-						(alias, model, platform_id, enabled, available, unavailable_reason,
-						 base_cost, high_cost,
-						 rpm_limit, rph_limit, rpd_limit, tpm_limit, tph_limit, tpd_limit,
-						 time_period_rules, supported_formats, custom_headers, key_ids, source,
-						 series, model_name, version, vendor, suffix, notes, sort_order, muid,
-						 created_at, updated_at)
-					VALUES (?,?,?, ?,1,'',
-					        ?,?,
-					        ?,?,?,?,?,?,
-					        ?,?,?,
-					        ?,?,
-					        ?,?,?,?,?,
-					        ?,?,?,
-					        ?,?)`,
+				// 列数 30、参数 28（enabled=1 / unavailable_reason='' 由字面量提供）：
+				// v4 加了 origin_device 列，必须与 UPDATE 分支同样写入设备归属，
+				// 否则新行归属为空串，每轮 apply 的 keep 判断都把它当过期行删掉。
+				res, ierr := tx.Exec(`INSERT INTO rapi (alias, model, platform_id, enabled, available, unavailable_reason, base_cost, high_cost, rpm_limit, rph_limit, rpd_limit, tpm_limit, tph_limit, tpd_limit, time_period_rules, supported_formats, custom_headers, key_ids, source, series, model_name, version, vendor, suffix, notes, sort_order, muid, origin_device, created_at, updated_at) VALUES (?,?,?,?,1,'',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 					r.Alias, r.Model, pid, b2i(r.Enabled),
 					r.BaseCost, r.HighCost,
 					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
 					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders, localKeyIDs, r.Source,
 					r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix, r.Notes, r.SortOrder, muid,
+					r.OriginDevice,
 					now, now)
 				if ierr == nil {
 					if id, ierr = res.LastInsertId(); ierr != nil {
@@ -560,14 +592,14 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 						rpm_limit=?, rph_limit=?, rpd_limit=?, tpm_limit=?, tph_limit=?, tpd_limit=?,
 						time_period_rules=?, supported_formats=?, custom_headers=?,
 						source=?, series=?, model_name=?, version=?, vendor=?, suffix=?,
-						notes=?, sort_order=?, updated_at=?
+						notes=?, sort_order=?, origin_device=?, updated_at=?
 					WHERE id=?`,
 					r.Alias, b2i(r.Enabled),
 					r.BaseCost, r.HighCost,
 					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
 					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders,
 					r.Source, r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix,
-					r.Notes, r.SortOrder, now, id); err != nil {
+					r.Notes, r.SortOrder, r.OriginDevice, now, id); err != nil {
 					return fmt.Errorf("update rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, err)
 				}
 				// 这条路径不改 muid（保持行现有值），所以签名里用行里那个值。
@@ -581,7 +613,7 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 						 rpm_limit, rph_limit, rpd_limit, tpm_limit, tph_limit, tpd_limit,
 						 time_period_rules, supported_formats, custom_headers, key_ids, source,
 						 series, model_name, version, vendor, suffix, notes, sort_order,
-						 created_at, updated_at)
+						 origin_device, created_at, updated_at)
 					VALUES (?,?,?, ?,1,'',
 					        ?,?,
 					        ?,?,?,?,?,?,
@@ -589,12 +621,14 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 					        ?,?,
 					        ?,?,?,?,?,
 					        ?,?,
+					        ?,
 					        ?,?)`,
 					r.Alias, r.Model, pid, b2i(r.Enabled),
 					r.BaseCost, r.HighCost,
 					r.RPMLimit, r.RPHLimit, r.RPDLimit, r.TPMLimit, r.TPHLimit, r.TPDLimit,
 					r.TimePeriodRules, r.SupportedFormats, r.CustomHeaders, localKeyIDs, r.Source,
 					r.Series, r.ModelName, r.Version, r.Vendor, r.Suffix, r.Notes, r.SortOrder,
+					r.OriginDevice,
 					now, now)
 				if ierr != nil {
 					return fmt.Errorf("insert rapi (%s,%s): %w", r.PlatformBaseURL, r.Model, ierr)
@@ -612,7 +646,12 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 		if err := syncBindingsTx(tx, id, pid, localKeyIDs); err != nil {
 			return fmt.Errorf("rapi (%s,%s) sync bindings: %w", r.PlatformBaseURL, r.Model, err)
 		}
-		ek := epKey{r.PlatformBaseURL, r.Model}
+		// v4：键必须与上面绑定表 / 过期扫描用的是同一个设备隔离键
+		// dk(origin, base_url)。裸 base_url 会让 rapiSeen 永远匹配不到
+		// 第 667 行用 id2BaseURL（dk 键）做的 keep 判断，于是每轮 apply
+		// 都把全部 rapi 当「中心已不存在」删掉——手工新增的模型首轮同步
+		// 后即消失。
+		ek := epKey{dk(r.OriginDevice, r.PlatformBaseURL), r.Model}
 		rapiSeen[ek] = struct{}{}
 		rapiIDByEP[ek] = id
 		if m := strings.TrimSpace(r.MUID); m != "" {
@@ -757,7 +796,7 @@ func (db *DB) applyBundleInto(env *bundle.Envelope, sourceURL string, st *ApplyS
 				return fmt.Errorf("lapi_rapi_order: rapi muid %q missing (validate should have caught)", m)
 			}
 		} else {
-			ek := epKey{o.RAPIPlatformBaseURL, o.RAPIModel}
+			ek := epKey{dk(o.OriginDevice, o.RAPIPlatformBaseURL), o.RAPIModel}
 			var found bool
 			rpid, found = rapiIDByEP[ek]
 			if !found {
