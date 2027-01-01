@@ -314,6 +314,8 @@ internal/
   supabase/         中心 PostgREST 客户端（管理模式直写）
 scripts/
   supabase_schema_v2.sql     中心 schema v2（自然键 + 版本触发器 + get_bundle/get_version）
+  supabase_schema_v3.sql     中心 schema v3（+ rapi.muid / lapi.source / lapi_rapi_order.rapi_muid）
+  supabase_schema_v4.sql     中心 schema v4（+ origin_device 设备归属隔离）
   supabase_verify_v2.sql     只读复核
   supabase_seed_example.sql  示例配置
 docs/
